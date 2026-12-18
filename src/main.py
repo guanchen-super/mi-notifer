@@ -1,0 +1,149 @@
+"""miNotifier 主入口
+
+用法：
+  python -m src.main                  # 定时检测 + Web 后台（Docker 默认）
+  python -m src.main --once           # 立即执行一次检测，输出报告，不推送
+  python -m src.main --check          # 检测一次，打印报告与脱敏配置
+  python -m src.main --login          # 米家云扫码登录（命令行）
+  python -m src.main --validate       # 仅校验配置
+  python -m src.main --no-web         # 只跑检测调度器，不启动 Web
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+import time
+from typing import Optional
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from . import config as cfgmod
+from .app_context import AppContext
+
+log = logging.getLogger("minotifier")
+
+
+def setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, str(level).upper(), logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
+    def job() -> None:
+        try:
+            ctx.run_check(notify=True)
+        except Exception as exc:
+            log.exception("检测任务执行异常：%s", exc)
+
+    cron = cfg["detection"].get("cron", "*/5 * * * *")
+    tz = cfg["detection"].get("timezone", "Asia/Shanghai")
+    try:
+        trigger = CronTrigger.from_crontab(cron, timezone=tz)
+    except ValueError as exc:
+        log.error("cron 表达式无效：%s（%s），使用默认周期", cron, exc)
+        trigger = CronTrigger.from_crontab("*/5 * * * *", timezone=tz)
+
+    scheduler = BackgroundScheduler(timezone=tz)
+    scheduler.add_job(job, trigger=trigger, id="check", max_instances=1, coalesce=True)
+    scheduler.start()
+    job()  # 启动即检测一次
+    return scheduler
+
+
+def _default_web_port() -> int:
+    """WEB_PORT 环境变量坏值不应让进程直接崩溃"""
+    try:
+        return int(os.environ.get("WEB_PORT", "") or 8080)
+    except ValueError:
+        return 8080
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="米家设备在线检测、报告与通知服务")
+    parser.add_argument("--config", help="配置文件路径")
+    parser.add_argument("--once", action="store_true", help="立即检测一次（不推送、不推进状态）")
+    parser.add_argument("--check", action="store_true", help="检测一次并打印报告与脱敏配置")
+    parser.add_argument("--login", action="store_true", help="米家云扫码登录（命令行）")
+    parser.add_argument("--validate", action="store_true", help="仅校验配置")
+    parser.add_argument("--no-web", action="store_true", help="不启动 Web 后台")
+    parser.add_argument("--web-port", type=int, default=_default_web_port(),
+                        help="Web 后台端口（默认 8080，可用 WEB_PORT 环境变量覆盖）")
+    parser.add_argument("--web-host", default="0.0.0.0", help="Web 监听地址（默认 0.0.0.0）")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    cfg = cfgmod.load_config(args.config)
+    setup_logging(cfg.get("log_level", "INFO"))
+    ctx = AppContext(args.config, base_cfg=cfg)  # 复用已加载配置，避免重复读盘
+
+    if args.validate:
+        errors = cfgmod.validate(ctx.runtime.snapshot())
+        if errors:
+            for err in errors:
+                log.error("配置错误：%s", err)
+            return 2
+        print("配置校验通过")
+        return 0
+
+    if args.login:
+        # 命令行模式直接走库的终端二维码流程，不依赖未启动的 Web 后台
+        auth_file = str(ctx.runtime.get(
+            "provider.mijia_cloud.auth_file", "/data/auth/mijia.json"
+        ))
+        try:
+            from mijiaAPI import mijiaAPI
+
+            api = mijiaAPI(auth_file)
+            api.login()  # 库会在终端打印二维码并等待扫码
+            print("登录完成，认证信息已保存到", auth_file)
+            return 0
+        except Exception as exc:
+            print(f"登录失败：{type(exc).__name__}: {exc}")
+            return 1
+
+    if args.once or args.check:
+        if args.check:
+            import json
+
+            print("=== 当前配置（已脱敏）===")
+            print(json.dumps(ctx.settings_view(), ensure_ascii=False, indent=2))
+            print("=== 检测结果 ===")
+        # dry_run：一次性手动检测只是预览，不推进离线计数/通知标记，
+        # 否则跑过 --once 后定时检测会因标记已通知而吞掉真实告警。
+        ctx.run_check(notify=False, dry_run=True)
+        print(ctx.last_report)
+        return 0
+
+    # 默认：定时检测 + Web 后台
+    scheduler = start_scheduler(ctx, ctx.runtime.snapshot())
+    log.info("调度器已启动，数据源=%s", ctx.runtime.active_provider())
+
+    if not args.no_web:
+        from .web.app import create_app
+
+        app = create_app(ctx)
+        log.info("Web 后台已启动：http://%s:%d", args.web_host, args.web_port)
+        try:
+            app.run(host=args.web_host, port=args.web_port, threaded=True, use_reloader=False)
+        finally:
+            scheduler.shutdown(wait=False)
+    else:
+        try:
+            while True:
+                time.sleep(60)
+        except (KeyboardInterrupt, SystemExit):
+            pass
+        scheduler.shutdown(wait=False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

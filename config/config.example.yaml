@@ -1,0 +1,74 @@
+# miNotifier 配置示例
+# 复制为 config/config.yaml 后修改；也可通过同名环境变量覆盖（见 README）
+
+# 数据源切换开关：mijia_cloud（社区米家云 API） | home_assistant（HA REST API）
+provider:
+  active: mijia_cloud
+
+  mijia_cloud:
+    # 认证文件路径，需挂载持久化卷；首次运行用 `python -m src.main --login` 扫码登录
+    auth_file: /data/auth/mijia.json
+    # 是否把米家 App 中的共享设备一并纳入检测
+    include_shared: true
+    # 每次拉取设备列表失败时最多重试次数
+    retries: 2
+
+  home_assistant:
+    # HA 的 REST API 地址（容器内能访问到的地址，例如 http://192.168.1.10:8123）
+    url: http://homeassistant.local:8123
+    # 长期访问令牌，在 HA 个人设置页生成；建议用环境变量 HA_TOKEN 覆盖
+    token: ""
+    # 只检测这些实体域；留空表示全部。米家集成常见域：switch sensor light climate cover fan vacuum button
+    include_domains: []
+    # 只检测实体 ID 匹配该正则的设备；留空表示全部
+    # 例：^(switch|sensor)\.(mi|xiaomi|lumi|yeelink|philips)
+    include_entity_regex: ""
+    # 一个设备聚合的实体判定方式：all_unavailable（全部实体不可用才算离线）| any_unavailable
+    aggregation: all_unavailable
+
+# 检测与告警判定
+detection:
+  # 检测周期（crontab 格式，默认每 5 分钟）；被调度器读取
+  cron: "*/5 * * * *"
+  timezone: Asia/Shanghai
+  # 连续 N 次检测到离线才判定为离线并推送
+  offline_threshold: 2
+  # 离线设备占比超过该阈值时判定为云端故障，抑制逐台告警
+  cloud_failure_ratio: 0.8
+  # 设备总数至少达到该值才启用云端故障抑制，避免设备少时误判
+  cloud_failure_min_devices: 3
+  # 云端故障恢复后是否推送一条"云端已恢复"通知
+  notify_cloud_recovery: true
+
+# 低频心跳：证明服务自身存活（只推异常模式下必开，否则服务静默死了没人知道）
+heartbeat:
+  enabled: true
+  # 每 N 小时推送一次心跳；0 表示禁用
+  interval_hours: 24
+
+# 报告
+report:
+  # 报告输出目录（建议挂载持久化卷）
+  dir: /data/reports
+  # 历史数据库路径
+  db_path: /data/minotifier.db
+  # 历史保留天数，0 表示永久保留
+  retention_days: 90
+  # 是否每次检测都生成 Markdown 报告文件
+  generate_markdown: true
+
+# 通知渠道（可同时启用多个）
+notify:
+  bark:
+    enabled: true
+    # 官方服务留 https://api.day.app；自建填自建地址，末尾不要斜杠
+    server: https://api.day.app
+    # Bark 设备 key，建议用环境变量 BARK_KEY 覆盖
+    key: ""
+    # 通知分组
+    group: miNotifier
+    # 是否加密推送（Bark 的加密推送需自己实现，这里仅留配置位）
+    encrypted: false
+
+# 日志级别
+log_level: INFO

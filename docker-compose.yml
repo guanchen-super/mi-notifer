@@ -1,0 +1,29 @@
+services:
+  minotifier:
+    image: minotifier:latest
+    container_name: minotifier
+    restart: unless-stopped
+    volumes:
+      - /share/Container/minotifier:/data
+      # 自定义配置（可选）。取消注释后使用 ./config/config.yaml
+      # - ./config/config.yaml:/app/config/config.yaml:ro
+    env_file:
+      - .env
+    environment:
+      TZ: "Asia/Shanghai"
+    networks:
+      qnet-static:
+        ipv4_address: 192.168.31.224
+
+networks:
+  qnet-static:
+    driver: qnet
+    driver_opts:
+      iface: "eth1"
+    ipam:
+      driver: qnet
+      options:
+        iface: "eth1"
+      config:
+        - subnet: 192.168.31.0/24
+          gateway: 192.168.31.1

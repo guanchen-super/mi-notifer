@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}报告 · miNotifier{% endblock %}
+{% block content %}
+<h1>检测报告</h1>
+<div class="card">
+  <div class="row" style="margin-bottom:12px">
+    <button class="btn" onclick="runCheck()" id="run-btn">立即检测</button>
+    <span class="muted">手动检测不会推送 Bark，仅刷新报告</span>
+  </div>
+  <div id="run-msg"></div>
+</div>
+<div class="card">
+  <h2>最新报告（全部设备的离线与异常汇总）</h2>
+  <pre id="report-body">{% if report %}{{ report }}{% else %}暂无报告，点击「立即检测」生成。{% endif %}</pre>
+</div>
+{% endblock %}
+
+{% block script %}
+<script>
+function runCheck(){
+  const btn=document.getElementById('run-btn');
+  btn.dataset.busyText=btn.textContent;
+  btn.disabled=true; btn.textContent='检测中…';
+  post('/api/check/run',new FormData(),j=>{
+    btn.disabled=false; btn.textContent='立即检测';
+    if(j.ok){
+      document.getElementById('report-body').textContent=j.report;
+      document.getElementById('run-msg').innerHTML='<div class="msg ok">检测完成：'+j.total+' 台，离线 '+j.offline+' 台</div>';
+    } else {
+      document.getElementById('run-msg').innerHTML='<div class="msg err">'+(j.message||'检测失败')+'</div>';
+    }
+  });
+}
+</script>
+{% endblock %}

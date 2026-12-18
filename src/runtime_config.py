@@ -1,0 +1,85 @@
+"""运行时配置：Web 页面写入 settings 表，覆盖 YAML/环境变量，热生效"""
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from typing import Any
+
+from .storage import Storage
+
+# 可被 Web 覆盖的设置项及类型
+OVERRIDABLE: dict[str, tuple[str, type]] = {
+    "provider": ("provider.active", str),
+    "bark_enabled": ("notify.bark.enabled", bool),
+    "bark_server": ("notify.bark.server", str),
+    "bark_key": ("notify.bark.key", str),
+    "bark_group": ("notify.bark.group", str),
+    "offline_threshold": ("detection.offline_threshold", int),
+    "cloud_failure_ratio": ("detection.cloud_failure_ratio", float),
+    "cloud_failure_min_devices": ("detection.cloud_failure_min_devices", int),
+    "heartbeat_enabled": ("heartbeat.enabled", bool),
+    "heartbeat_hours": ("heartbeat.interval_hours", float),
+    "ha_url": ("provider.home_assistant.url", str),
+    "ha_token": ("provider.home_assistant.token", str),
+    "mijia_auth_file": ("provider.mijia_cloud.auth_file", str),
+}
+
+
+def _get(cfg: dict, path: str) -> Any:
+    node: Any = cfg
+    for part in path.split("."):
+        if not isinstance(node, dict) or part not in node:
+            raise KeyError(path)
+        node = node[part]
+    return node
+
+
+def _set(cfg: dict, path: str, value: Any) -> None:
+    parts = path.split(".")
+    node = cfg
+    for part in parts[:-1]:
+        node = node.setdefault(part, {})
+    node[parts[-1]] = value
+
+
+class RuntimeConfig:
+    """每次读取时合并 settings 表，实现配置热生效"""
+
+    def __init__(self, base: dict, storage: Storage):
+        self.base = base
+        self.storage = storage
+
+    def snapshot(self) -> dict:
+        cfg = deepcopy(self.base)
+        stored = self.storage.all_settings()
+        for key, (path, target) in OVERRIDABLE.items():
+            if key not in stored:
+                continue
+            raw = stored[key]
+            try:
+                value = json.loads(raw)
+            except (ValueError, TypeError):
+                value = raw
+            if target is bool and isinstance(value, str):
+                value = value.lower() in ("1", "true", "yes", "on")
+            else:
+                try:
+                    value = target(value)
+                except (ValueError, TypeError):
+                    continue
+            _set(cfg, path, value)
+        return cfg
+
+    def get(self, path: str, default: Any = None) -> Any:
+        try:
+            return _get(self.snapshot(), path)
+        except KeyError:
+            return default
+
+    def set(self, key: str, value: Any) -> None:
+        if key not in OVERRIDABLE:
+            raise KeyError(f"不可覆盖的设置项：{key}")
+        self.storage.set_setting(key, json.dumps(value, ensure_ascii=False))
+
+    def active_provider(self) -> str:
+        return str(self.get("provider.active", "mijia_cloud"))

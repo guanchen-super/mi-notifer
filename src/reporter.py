@@ -1,0 +1,149 @@
+"""报告生成：Markdown 文件 + 历史趋势"""
+from __future__ import annotations
+
+import logging
+import os
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from .models import CheckResult, DeviceState, Event
+from .storage import Storage
+
+log = logging.getLogger(__name__)
+
+
+class Reporter:
+    def __init__(self, cfg: dict, storage: Storage):
+        rep = cfg.get("report", {})
+        self.dir = Path(rep.get("dir", "/data/reports")).expanduser()
+        self.enabled = bool(rep.get("generate_markdown", True))
+        self.retention_days = int(rep.get("retention_days", 90) or 0)
+        self.storage = storage
+        if self.enabled:
+            self.dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _atomic_write(path: Path, text: str) -> None:
+        """先写临时文件再原子替换，避免进程中断留下半截报告"""
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    def prune_files(self) -> None:
+        """按保留天数清理旧报告文件（latest.md 保留），避免文件无限累积。"""
+        if not self.enabled or self.retention_days <= 0 or not self.dir.exists():
+            return
+        cutoff = (datetime.now() - timedelta(days=self.retention_days)).timestamp()
+        removed = 0
+        for path in self.dir.glob("report-*.md"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                log.warning("清理报告文件失败：%s", path)
+        if removed:
+            log.info("已清理 %d 个过期报告文件", removed)
+
+    def generate(self, result: CheckResult, events: list[Event],
+                 write_files: bool = True) -> str:
+        """返回报告 Markdown 文本。write_files=False 时只生成内存文本（dry_run 预览用）"""
+        lines: list[str] = []
+        ts = result.checked_at.strftime("%Y-%m-%d %H:%M:%S")
+        lines.append(f"# 米家设备在线检测报告")
+        lines.append("")
+        lines.append(f"- 检测时间：{ts}")
+        lines.append(f"- 数据源：{result.provider}")
+        lines.append(f"- 设备总数：{result.total}")
+        lines.append(f"- 在线：{result.online_count}　离线：{len(result.offline_devices)}"
+                     f"　未知：{result.total - result.online_count - len(result.offline_devices)}")
+
+        if not result.ok:
+            lines.append("")
+            lines.append(f"> **检测失败**：{result.error}")
+        elif result.raw.get("degraded"):
+            # 直接读 detector 的实际判定结果，避免报告层硬编码阈值与配置不一致
+            lines.append("")
+            lines.append("> **注意**：离线比例过高，已判定为疑似云端异常，本次未逐台确认离线。")
+
+        lines.append("")
+        lines.append("## 离线设备")
+        if result.offline_devices:
+            lines.append("")
+            lines.append("| 设备 | 分组 | 型号 | DID | 归属网关 |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for d in result.offline_devices:
+                display = d.raw.get("display_name") or d.name
+                group = d.raw.get("group") or "-"
+                lines.append(
+                    f"| {display} | {group} | {d.model or '-'} | `{d.did}` | {d.parent_did or '-'} |"
+                )
+        else:
+            lines.append("")
+            lines.append("无")
+
+        unknown = [d for d in result.devices if d.state == DeviceState.UNKNOWN]
+        if unknown:
+            lines.append("")
+            lines.append("## 状态未知（接口未返回在线字段，不计入离线）")
+            lines.append("")
+            lines.append("、".join((d.raw.get("display_name") or d.name) for d in unknown))
+
+        match_report = result.raw.get("match_report") or []
+        ignored = [m for m in match_report if m.get("ignored")]
+        unmatched = [m for m in match_report if m.get("match") == "unmatched"]
+        if ignored:
+            lines.append("")
+            lines.append(f"## 已忽略设备（{len(ignored)} 台，不参与检测）")
+            lines.append("")
+            lines.append("、".join(m["name"] for m in ignored))
+        if unmatched:
+            lines.append("")
+            lines.append(f"## 待关联设备（{len(unmatched)} 台，未匹配到档案）")
+            lines.append("")
+            lines.append(
+                "、".join(m["name"] for m in unmatched)
+                + "　——可在后台「设备配置」中手动关联或新建档案。"
+            )
+
+        lines.append("")
+        lines.append("## 本次事件")
+        if events:
+            for ev in events:
+                lines.append(f"- [{ev.kind}] {ev.title}：{ev.message}")
+        else:
+            lines.append("- 无异常")
+
+        lines.append("")
+        lines.append("## 最近检测趋势")
+        lines.append("")
+        lines.append("| 时间 | 总数 | 在线 | 离线 | 未知 | 状态 |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
+        for row in self.storage.recent_checks(result.provider, limit=12):
+            t = row["checked_at"].replace("T", " ")[:19]
+            unknown_n = row["total"] - row["online"] - row["offline"]
+            status = "云端异常" if row["degraded"] else ("检测失败" if row["error"] else "正常")
+            lines.append(
+                f"| {t} | {row['total']} | {row['online']} | {row['offline']} | {unknown_n} | {status} |"
+            )
+
+        text = "\n".join(lines) + "\n"
+
+        if self.enabled and write_files:
+            # 落盘失败（磁盘满、目录只读、挂载丢失）不能让整轮检测失败：
+            # 报告只是产物，告警推送与事件落库必须照常完成。
+            try:
+                filename = result.checked_at.strftime("report-%Y%m%d-%H%M%S.md")
+                path = self.dir / filename
+                self._atomic_write(path, text)
+                self._atomic_write(self.dir / "latest.md", text)
+                # 低频清理：每 6 小时最多一次，避免每次检测都扫描目录
+                now_ts = time.time()
+                if now_ts - getattr(self, "_last_prune", 0) > 6 * 3600:
+                    self.prune_files()
+                    self._last_prune = now_ts
+                log.info("报告已写入 %s", path)
+            except OSError as exc:
+                log.error("报告写入失败（不影响检测与推送）：%s", exc)
+        return text

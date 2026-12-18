@@ -1,0 +1,444 @@
+"""Web 后台：密码登录、设备配置、数据源切换、扫码、Bark、报告与历史"""
+from __future__ import annotations
+
+import copy
+import logging
+import os
+import secrets
+import time
+from collections import defaultdict
+from functools import wraps
+
+from flask import (
+    Flask,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from ..app_context import AppContext
+from ..profiles import canonical_name
+
+SECRET_KEY_SETTING = "web_secret_key"
+SETUP_TOKEN_SETTING = "web_setup_token"
+
+log = logging.getLogger(__name__)
+
+# 登录失败限速：同一来源 IP 在窗口内连续失败后短暂锁定，防止内网暴力破解
+_LOGIN_FAILS: dict[str, list[float]] = defaultdict(list)
+_LOGIN_WINDOW = 300  # 秒
+_LOGIN_MAX_FAILS = 5
+
+
+def create_app(ctx: AppContext) -> Flask:
+    app = Flask(__name__, template_folder="templates")
+    secret = ctx.storage.get_setting(SECRET_KEY_SETTING)
+    if not secret:
+        secret = secrets.token_hex(32)
+        ctx.storage.set_setting(SECRET_KEY_SETTING, secret)
+    app.secret_key = secret
+    # 会话 Cookie 加固：禁止 JS 读取、仅同站请求携带（配合下方 CSRF Token 双重防护）
+    app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+    # 反向代理部署（NAS 上很常见）时 request.remote_addr 会统一变成代理 IP，
+    # 登录失败限速就会把所有人算成同一来源：一个人连错 5 次即锁死全部用户。
+    # 显式声明 WEB_TRUST_PROXY=1 表示前面有可信反代会注入 X-Forwarded-For。
+    # 默认关闭：直接暴露端口时信任该头会让攻击者伪造 IP 绕过限速。
+    if os.environ.get("WEB_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes", "on"):
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+    @app.after_request
+    def _security_headers(resp):
+        # 页面大量使用内联 <style>/<script>，script-src 只能放行 unsafe-inline；
+        # 但外部脚本源、框架嵌套、MIME 嗅探、引用来源与跨站表单一律禁止。
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' data: https:; "
+            "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+            "connect-src 'self'; object-src 'none'; frame-ancestors 'none'; "
+            "base-uri 'self'; form-action 'self'"
+        )
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    # Flask 3 已弃用 JSON_AS_ASCII，改用 json 提供器
+    try:
+        app.json.ensure_ascii = False
+    except AttributeError:  # 兼容旧版 Flask
+        app.config["JSON_AS_ASCII"] = False
+
+    # ---------- CSRF 防护 ----------
+    # 会话内一次性 Token：页面渲染时注入（meta/隐藏域/fetch 头），POST 必须回传。
+    # SameSite=Lax 之外的第二道防线，防止局域网内恶意页面跨站提交表单。
+    def _ensure_csrf_token() -> str:
+        token = session.get("_csrf_token")
+        if not token:
+            token = secrets.token_urlsafe(32)
+            session["_csrf_token"] = token
+        return str(token)
+
+    @app.context_processor
+    def _inject_csrf():
+        return {"csrf_token": _ensure_csrf_token}
+
+    @app.before_request
+    def _csrf_protect():
+        if request.method != "POST":
+            return None
+        expected = session.get("_csrf_token")
+        sent = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token")
+        if not expected or not sent or not secrets.compare_digest(str(expected), str(sent)):
+            return jsonify({"ok": False, "message": "请求校验失败（CSRF），请刷新页面后重试"}), 403
+        return None
+
+    def _rotate_session(username: str) -> None:
+        """登录成功后丢弃旧会话并换发 CSRF Token，防止会话固定。
+
+        必须在 before_request 的 CSRF 校验之后调用：校验用旧 token，
+        换发的新 token 由后续渲染的页面注入。
+        """
+        session.clear()
+        session["user"] = username
+        session["_csrf_token"] = secrets.token_urlsafe(32)
+
+    # 首次设置密码需要一个一次性令牌，防止局域网内被抢先设置密码。
+    # 令牌打印到启动日志（docker compose logs 可见），也允许 WEB_SETUP_TOKEN 环境变量指定。
+    setup_token = os.environ.get("WEB_SETUP_TOKEN", "").strip()
+    if not setup_token:
+        setup_token = ctx.storage.get_setting(SETUP_TOKEN_SETTING)
+    if not setup_token:
+        setup_token = secrets.token_urlsafe(9)
+        ctx.storage.set_setting(SETUP_TOKEN_SETTING, setup_token)
+    app.config["SETUP_TOKEN"] = setup_token
+    if not ctx.storage.has_any_user():
+        # 仅在尚未设置密码时打印，避免每次启动都暴露令牌
+        log.warning("首次设置后台密码需要初始化令牌 WEB_SETUP_TOKEN=%s（也可在 .env 中自定义）", setup_token)
+
+    def _prune_login_fails() -> None:
+        """清理窗口外的失败记录，避免 _LOGIN_FAILS 随来源 IP 无限增长"""
+        now = time.time()
+        for ip in list(_LOGIN_FAILS):
+            hits = [t for t in _LOGIN_FAILS[ip] if now - t < _LOGIN_WINDOW]
+            if hits:
+                _LOGIN_FAILS[ip] = hits
+            else:
+                _LOGIN_FAILS.pop(ip, None)
+
+    def login_blocked() -> bool:
+        _prune_login_fails()
+        ip = request.remote_addr or "unknown"
+        return len(_LOGIN_FAILS.get(ip, [])) >= _LOGIN_MAX_FAILS
+
+    def note_login_failure() -> None:
+        _prune_login_fails()
+        _LOGIN_FAILS[request.remote_addr or "unknown"].append(time.time())
+
+
+    def login_required(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            if not session.get("user"):
+                return redirect(url_for("login"))
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    # ---------- 登录 ----------
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        need_setup = not ctx.storage.has_any_user()
+        error = ""
+        if request.method == "POST":
+            if login_blocked():
+                error = "尝试次数过多，请稍后再试"
+                return render_template("login.html", need_setup=need_setup, error=error), 429
+            username = request.form.get("username", "").strip()
+            password = request.form.get("password", "")
+            if need_setup:
+                token = request.form.get("setup_token", "").strip()
+                if not secrets.compare_digest(token, str(app.config["SETUP_TOKEN"])):
+                    note_login_failure()
+                    error = "初始化令牌不正确，请查看容器启动日志中的 WEB_SETUP_TOKEN"
+                elif len(username) < 1 or len(password) < 8:
+                    note_login_failure()
+                    error = "用户名不能为空，密码至少 8 位"
+                else:
+                    ctx.storage.save_user(username, generate_password_hash(password))
+                    _rotate_session(username)
+                    _LOGIN_FAILS.pop(request.remote_addr or "unknown", None)
+                    return redirect(url_for("index"))
+            else:
+                user = ctx.storage.get_user(username)
+                if user and check_password_hash(user["password_hash"], password):
+                    _rotate_session(username)
+                    _LOGIN_FAILS.pop(request.remote_addr or "unknown", None)
+                    return redirect(url_for("index"))
+                note_login_failure()
+                error = "用户名或密码错误"
+        return render_template("login.html", need_setup=need_setup, error=error)
+
+    @app.route("/logout", methods=["POST"])
+    def logout():
+        session.pop("user", None)
+        return redirect(url_for("login"))
+
+    # ---------- 仪表盘 ----------
+    @app.route("/")
+    @login_required
+    def index():
+        active = ctx.runtime.active_provider()
+        checks = ctx.storage.recent_checks(active, limit=12)
+        events = ctx.storage.recent_events(limit=10)
+        token = ctx.login_service.token_info()
+        return render_template(
+            "index.html",
+            user=session.get("user"),
+            active=active,
+            checks=checks,
+            events=events,
+            token=token,
+            is_checking=ctx.is_checking,
+        )
+
+    # ---------- 设备配置 ----------
+    @app.route("/devices")
+    @login_required
+    def devices():
+        active = ctx.runtime.active_provider()
+        force = request.args.get("refresh") == "1"
+        cached_devices, fetch_error = ctx.devices_view(force_refresh=force)
+        devices_copy = copy.deepcopy(cached_devices)
+        devices_copy, report = ctx.resolver.apply(devices_copy)
+        profiles = ctx.storage.all_profiles()
+        aliases = ctx.storage.all_name_aliases(active)
+        return render_template(
+            "devices.html",
+            user=session.get("user"),
+            devices=devices_copy,
+            match_report=report,
+            profiles=profiles,
+            aliases=aliases,
+            active=active,
+            error=fetch_error,
+        )
+
+    @app.route("/api/profile/save", methods=["POST"])
+    @login_required
+    def api_profile_save():
+        raw_key = request.form.get("key", "").strip()
+        display = request.form.get("display_name", "").strip()
+        group = request.form.get("group", "").strip()
+        ignored = request.form.get("ignored") == "on"
+        muted = request.form.get("muted") == "on"
+        threshold_raw = request.form.get("offline_threshold", "").strip()
+        threshold = None
+        if threshold_raw:
+            # isdigit() 不可靠："²".isdigit() 为 True 但 int() 会抛 ValueError 500
+            try:
+                parsed = int(threshold_raw, 10)
+            except ValueError:
+                return jsonify({"ok": False, "message": "单设备阈值必须是正整数"}), 400
+            if parsed < 1:
+                return jsonify({"ok": False, "message": "单设备阈值必须不小于 1"}), 400
+            threshold = parsed
+        raw_name = request.form.get("raw_name", "").strip()
+        # 档案主键必须与匹配逻辑使用同一规范化规则，否则保存后永远匹配不上
+        key = canonical_name(raw_key)
+        if not key:
+            return jsonify({"ok": False, "message": "设备标识不能为空或全为符号"}), 400
+        ctx.storage.save_profile(key, display or raw_name or raw_key or key,
+                                 group, ignored, threshold, muted, raw_name)
+        return jsonify({"ok": True, "message": "档案已保存"})
+
+    @app.route("/api/profile/delete", methods=["POST"])
+    @login_required
+    def api_profile_delete():
+        # 与保存走同一套规范化：设备页「配置」按钮回填的可能是原始设备名，
+        # 不规范化就删不掉（接口仍返回 ok，用户以为删了）。
+        key = canonical_name(request.form.get("key", ""))
+        if not key:
+            return jsonify({"ok": False, "message": "设备标识不能为空或全为符号"}), 400
+        ctx.storage.delete_profile(key)
+        return jsonify({"ok": True, "message": "档案已删除"})
+
+    @app.route("/api/profile/alias", methods=["POST"])
+    @login_required
+    def api_profile_alias():
+        active = ctx.runtime.active_provider()
+        did = request.form.get("did", "").strip()
+        name = request.form.get("name", "").strip()
+        # 与保存/删除走同一套规范化，否则关联指向一个永远匹配不上的档案
+        key = canonical_name(request.form.get("key", ""))
+        if not did or not key:
+            return jsonify({"ok": False, "message": "参数不完整或档案标识无效"}), 400
+        if key not in {p.canonical_key for p in ctx.storage.all_profiles()}:
+            return jsonify({"ok": False, "message": "档案不存在，请先新建档案"}), 400
+        ctx.storage.save_name_alias(active, did, name, key)
+        return jsonify({"ok": True, "message": "已关联，后续自动套用该档案"})
+
+    @app.route("/api/profile/new", methods=["POST"])
+    @login_required
+    def api_profile_new():
+        """从设备名新建档案并立即关联"""
+        active = ctx.runtime.active_provider()
+        did = request.form.get("did", "").strip()
+        name = request.form.get("name", "").strip()
+        if not name:
+            return jsonify({"ok": False, "message": "设备名不能为空"}), 400
+        key = canonical_name(name)
+        if not key:
+            return jsonify({"ok": False, "message": "设备名规范化后为空，请换一个名称"}), 400
+        ctx.storage.save_profile(key, name, "", False, None, False, name)
+        if did:
+            ctx.storage.save_name_alias(active, did, name, key)
+        return jsonify({"ok": True, "key": key, "message": "已新建档案并关联"})
+
+    # ---------- 数据源切换 ----------
+    @app.route("/datasource", methods=["GET", "POST"])
+    @login_required
+    def datasource():
+        active = ctx.runtime.active_provider()
+        if request.method == "POST":
+            target = request.form.get("provider", "").strip()
+            if target not in ("mijia_cloud", "home_assistant"):
+                return render_template("datasource.html", user=session.get("user"),
+                                       active=active, error="未知数据源")
+            ctx.runtime.set("provider", target)
+            if request.form.get("ha_url"):
+                ctx.runtime.set("ha_url", request.form["ha_url"].strip())
+            if request.form.get("ha_token"):
+                ctx.runtime.set("ha_token", request.form["ha_token"].strip())
+            ctx.refresh_login_service()
+            ctx.invalidate_devices_cache()  # 切数据源后旧设备列表不能再展示
+            active = target
+        cfg = ctx.runtime.snapshot()
+        return render_template(
+            "datasource.html",
+            user=session.get("user"),
+            active=active,
+            cfg=cfg,
+            error="",
+            message="已切换，下一次检测起生效" if request.method == "POST" else "",
+        )
+
+    # ---------- 扫码 ----------
+    @app.route("/login-mijia")
+    @login_required
+    def login_mijia():
+        return render_template("login_mijia.html", user=session.get("user"),
+                               status=ctx.login_service.status())
+
+    @app.route("/api/login/start", methods=["POST"])
+    @login_required
+    def api_login_start():
+        result = ctx.login_service.start()
+        return jsonify(result)
+
+    @app.route("/api/login/status")
+    @login_required
+    def api_login_status():
+        return jsonify(ctx.login_service.status())
+
+    @app.route("/api/login/refresh", methods=["POST"])
+    @login_required
+    def api_login_refresh():
+        return jsonify(ctx.login_service.refresh_token())
+
+    # ---------- Bark 配置 ----------
+    @app.route("/notify", methods=["GET", "POST"])
+    @login_required
+    def notify():
+        message = ""
+        if request.method == "POST":
+            errors: list[str] = []
+            pending: list[tuple] = []
+            # checkbox 未勾选时浏览器不提交该字段，必须显式写 False，
+            # 否则取消勾选永远保存不上。
+            pending.append(("bark_enabled", request.form.get("bark_enabled") == "on"))
+            pending.append(("heartbeat_enabled", request.form.get("heartbeat_enabled") == "on"))
+            for key in ("bark_server", "bark_group"):
+                if key in request.form:
+                    pending.append((key, request.form[key].strip()))
+            # Bark key 是敏感信息：页面不回显，留空表示保持原值，避免误清空
+            bark_key = request.form.get("bark_key", "").strip()
+            if bark_key:
+                pending.append(("bark_key", bark_key))
+
+            def _num(key: str, label: str, cast, lo: float, hi: float) -> None:
+                """数值项校验：坏值直接报错，不再静默存进 settings 表"""
+                if key not in request.form:
+                    return
+                raw = request.form.get(key, "").strip()
+                if not raw:
+                    errors.append(f"{label}不能为空")
+                    return
+                try:
+                    value = cast(raw)
+                except (ValueError, TypeError):
+                    errors.append(f"{label}格式不正确")
+                    return
+                if not lo <= value <= hi:
+                    errors.append(f"{label}必须在 {lo} ~ {hi} 之间")
+                    return
+                pending.append((key, value))
+
+            _num("offline_threshold", "连续离线次数阈值", int, 1, 100)
+            _num("cloud_failure_ratio", "云端故障离线比例", float, 0.1, 1.0)
+            _num("cloud_failure_min_devices", "云端故障抑制最少设备数", int, 1, 1000)
+            _num("heartbeat_hours", "心跳间隔", float, 1, 720)
+
+            # 全部校验通过才落盘。原实现先写开关、再校验数值，
+            # 数值填错时页面提示"保存失败"，但开关其实已经被改掉了。
+            if errors:
+                message = "；".join(errors)
+            else:
+                for key, value in pending:
+                    ctx.runtime.set(key, value)
+                message = "配置已保存，下一次检测起生效"
+        cfg = ctx.runtime.snapshot()
+        return render_template("notify.html", user=session.get("user"), cfg=cfg, message=message)
+
+    # ---------- 报告与历史 ----------
+    @app.route("/report")
+    @login_required
+    def report():
+        return render_template(
+            "report.html",
+            user=session.get("user"),
+            report=ctx.last_report,
+            events=ctx.last_events,
+        )
+
+    @app.route("/api/check/run", methods=["POST"])
+    @login_required
+    def api_check_run():
+        try:
+            # dry_run：手动检测只是预览，不推进离线计数、不置已通知标记、
+            # 不写历史，否则定时检测会因标记已通知而永远不再推送（吞告警）。
+            result, events, text = ctx.run_check(notify=False, dry_run=True)
+            return jsonify({
+                "ok": True,
+                "total": result.total,
+                "online": result.online_count,
+                "offline": len(result.offline_devices),
+                "error": result.error,
+                "report": text,
+            })
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "message": str(exc)}), 409
+
+    @app.route("/api/state")
+    @login_required
+    def api_state():
+        return jsonify({
+            "is_checking": ctx.is_checking,
+            "active_provider": ctx.runtime.active_provider(),
+            "token": ctx.login_service.token_info(),
+        })
+
+    return app

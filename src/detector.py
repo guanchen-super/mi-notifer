@@ -1,0 +1,299 @@
+"""检测判定：连续 N 次离线、恢复通知、云端故障抑制、心跳
+
+设备状态以"档案 key"为稳定标识存储，因此切换数据源后同一台设备的
+离线计数与通知去重状态可以延续，不会重复告警或从零开始。
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Optional
+
+from . import config as cfgmod
+from .models import CheckResult, Device, DeviceState, Event
+from .storage import Storage
+from .profiles import ProfileResolver, STATE_PROVIDER
+
+log = logging.getLogger(__name__)
+
+META_CLOUD_DEGRADED = "cloud_degraded"
+META_PROVIDER_ERROR = "provider_error"
+META_LAST_HEARTBEAT = "last_heartbeat"
+
+
+class Detector:
+    def __init__(self, cfg: dict, storage: Storage):
+        det = cfg.get("detection", {})
+        self.threshold = max(1, int(det.get("offline_threshold", 2)))
+        self.ratio = float(det.get("cloud_failure_ratio", 0.8))
+        self.min_devices = int(det.get("cloud_failure_min_devices", 3))
+        self.notify_cloud_recovery = bool(det.get("notify_cloud_recovery", True))
+        # 同一档案下多个来源（HA 一个设备的多个实体、按名称包含关系匹配上的多台设备）
+        # 如何折叠成一个"设备"：all=全部来源都离线才算离线，any=任一来源离线即算。
+        # 该判定只有在这一层才能做——provider 拿不到"哪些实体属于同一台设备"的信息
+        # （HA /api/states 不返回 device_id），所以配置项必须在这里生效。
+        self.aggregation = cfgmod.normalize_aggregation(
+            cfg.get("provider", {}).get("home_assistant", {}).get("aggregation")
+        )
+        hb = cfg.get("heartbeat", {})
+        self.heartbeat_enabled = bool(hb.get("enabled", True))
+        self.heartbeat_hours = float(hb.get("interval_hours", 24) or 0)
+        self.storage = storage
+        self.resolver = ProfileResolver(storage)
+        self._runtime = None
+
+    def set_runtime(self, runtime) -> None:
+        self._runtime = runtime
+
+    def _refresh_from_runtime(self) -> None:
+        if self._runtime is None:
+            return
+        self.threshold = max(1, int(self._runtime.get("detection.offline_threshold", self.threshold)))
+        self.ratio = float(self._runtime.get("detection.cloud_failure_ratio", self.ratio))
+        self.min_devices = int(self._runtime.get("detection.cloud_failure_min_devices", self.min_devices))
+        self.heartbeat_enabled = bool(self._runtime.get("heartbeat.enabled", self.heartbeat_enabled))
+        self.heartbeat_hours = float(self._runtime.get("heartbeat.interval_hours", self.heartbeat_hours) or 0)
+        self.aggregation = cfgmod.normalize_aggregation(
+            self._runtime.get("provider.home_assistant.aggregation", self.aggregation)
+        )
+
+    def _aggregation_mode(self) -> str:
+        """归一化为 all / any；无法识别的配置一律走保守的 all"""
+        return "all" if cfgmod.normalize_aggregation(self.aggregation) == cfgmod.AGGREGATION_ALL else "any"
+
+    @staticmethod
+    def _group_key(dev: Device) -> str:
+        """告警分组键：有档案用档案 key（跨数据源延续），否则回退到来源 did。
+
+        同一 key 下的所有设备必须合并成**一次**判定：原实现逐台设备读写同一行
+        状态，多来源时会互相覆盖，并在同一轮里既报"离线"又报"恢复"。
+        """
+        return str(dev.raw.get("profile_key") or f"did:{dev.did}")
+
+    @staticmethod
+    def _display(dev: Device) -> str:
+        return str(dev.raw.get("display_name") or dev.name)
+
+    def _finish(self, result: CheckResult, events: list[Event], degraded: bool,
+                dry_run: bool = False) -> list[Event]:
+        """统一收尾：记录检测历史，并保证每条路径都能发出心跳。
+
+        原实现只有"逐台判定"这一条路径会调用心跳，上游异常/云端抑制期间
+        服务虽然仍在运行，却永远不心跳，无法与进程卡死区分。
+        dry_run（手动预览）不写历史、不心跳。
+        """
+        if not dry_run:
+            self.storage.record_check(result, degraded=degraded)
+            events.extend(self.maybe_heartbeat(now=result.checked_at))
+        return events
+
+    def evaluate(self, result: CheckResult, dry_run: bool = False) -> list[Event]:
+        """对一次检测结果判定，返回需要通知的事件列表
+
+        dry_run=True 时只按当前已存状态"预演"判定结果，不写任何状态：
+        不推进连续离线计数、不置已通知标记、不改 meta、不写历史。
+        用于 Web 手动检测与 CLI --once，避免预览一次就把告警吞掉。
+        """
+        events: list[Event] = []
+        self._refresh_from_runtime()
+
+        # 0) 应用设备档案：忽略过滤、展示回写、单设备阈值/静音
+        result.devices, match_report = self.resolver.apply(result.devices)
+        result.raw["match_report"] = match_report
+        result.raw["degraded"] = False  # 供报告读取，避免报告层重复硬编码阈值
+
+        # 1) 上游整体异常：不可根据本次数据判断设备，抑制逐台告警
+        if not result.ok:
+            if self.storage.get_meta(META_PROVIDER_ERROR) != "1":
+                if not dry_run:
+                    self.storage.set_meta(META_PROVIDER_ERROR, "1")
+                events.append(
+                    Event(
+                        kind="provider_error",
+                        title=f"[{result.provider}] 检测失败",
+                        message=result.error or "数据源不可用",
+                        detail={"provider": result.provider},
+                    )
+                )
+            return self._finish(result, events, degraded=False, dry_run=dry_run)
+
+        # 上游异常恢复：只推一次，避免长时间故障时每隔一个周期刷屏
+        if self.storage.get_meta(META_PROVIDER_ERROR) == "1":
+            if not dry_run:
+                self.storage.set_meta(META_PROVIDER_ERROR, "0")
+            if self.notify_cloud_recovery:
+                events.append(
+                    Event(
+                        kind="provider_recovered",
+                        title=f"[{result.provider}] 数据源已恢复",
+                        message="上游接口恢复正常，设备状态检测已恢复。",
+                        detail={"provider": result.provider},
+                    )
+                )
+
+        # 2) 云端故障抑制：大面积离线时判为上游异常，不逐台刷屏
+        degraded = result.total >= self.min_devices and result.offline_ratio >= self.ratio
+        result.raw["degraded"] = degraded
+        was_degraded = self.storage.get_meta(META_CLOUD_DEGRADED) == "1"
+
+        if degraded:
+            if not dry_run:
+                self.storage.set_meta(META_CLOUD_DEGRADED, "1")
+            if not was_degraded:
+                events.append(
+                    Event(
+                        kind="cloud_degraded",
+                        title=f"[{result.provider}] 疑似云端异常，已抑制逐台告警",
+                        message=(
+                            f"{len(result.offline_devices)}/{result.total} 台设备显示离线"
+                            f"（{result.offline_ratio:.0%}），超过阈值 {self.ratio:.0%}，"
+                            "判定为数据源整体异常而非设备真实离线。"
+                        ),
+                        detail={"ratio": result.offline_ratio, "total": result.total},
+                    )
+                )
+            # 抑制期间**不改动**任何设备的连续计数与通知标记：
+            # 原实现把两者清零，云端抖动一次就会让真实离线设备从零重新计数，
+            # 可能在震荡中永远达不到阈值，也会在恢复后重复推送。
+            return self._finish(result, events, degraded=True, dry_run=dry_run)
+
+        if was_degraded:
+            if not dry_run:
+                self.storage.set_meta(META_CLOUD_DEGRADED, "0")
+            if self.notify_cloud_recovery:
+                still_offline = [self._display(d) for d in result.offline_devices]
+                events.append(
+                    Event(
+                        kind="cloud_recovered",
+                        title=f"[{result.provider}] 云端状态已恢复",
+                        message=(
+                            "设备在线状态恢复正常。"
+                            + (f"仍离线：{', '.join(still_offline)}" if still_offline else "当前无离线设备。")
+                        ),
+                        detail={"still_offline": still_offline},
+                    )
+                )
+
+        # 3) 按告警分组聚合后判定
+        #    一次检测内所有来源合并成一组（同一档案 = 同一台设备），
+        #    这样多来源不会互相覆盖计数，也不会一轮里既报离线又报恢复。
+        groups: dict[str, list[Device]] = {}
+        for dev in result.devices:
+            groups.setdefault(self._group_key(dev), []).append(dev)
+
+        prev_states = self.storage.all_device_states(STATE_PROVIDER)
+        pending: list[tuple] = []
+        for key, devs in groups.items():
+            events.extend(
+                self._evaluate_group(key, devs, result.provider, prev_states, pending, dry_run)
+            )
+        if not dry_run and pending:
+            self.storage.bulk_upsert_device_states(pending)
+
+        return self._finish(result, events, degraded=False, dry_run=dry_run)
+
+    def _evaluate_group(self, key: str, devs: list[Device], provider: str,
+                        prev_states: dict, pending: list[tuple],
+                        dry_run: bool = False) -> list[Event]:
+        """对"一台设备"（一个档案下的全部来源）做一次判定
+
+        状态行分两级：
+          key                档案级：连续离线次数 + 已通知标记（判定与去重都在这里）
+          key|src:{did}      来源级：各来源自己的连续离线次数（仅供诊断，多来源时才写）
+        单来源时两级合一，仍沿用旧的 key，历史数据无需迁移。
+        """
+        events: list[Event] = []
+        prev = prev_states.get(key)
+        consecutive = int(prev["consecutive_offline"]) if prev else 0
+        notified = bool(prev and prev["notified_offline"])
+
+        muted = any(bool(d.raw.get("muted", False)) for d in devs)
+        # 单设备阈值优先于全局；同组内取最敏感的那个
+        thresholds = [int(d.raw.get("offline_threshold") or 0) for d in devs]
+        thresholds = [t for t in thresholds if t > 0]
+        threshold = min(thresholds) if thresholds else self.threshold
+        display = self._display(devs[0])
+
+        offline = [d for d in devs if d.state == DeviceState.OFFLINE]
+        if self._aggregation_mode() == "all":
+            offline_now = bool(devs) and len(offline) == len(devs)
+        else:
+            offline_now = bool(offline)
+        all_online = all(d.state == DeviceState.ONLINE for d in devs)
+
+        if offline_now:
+            consecutive += 1
+            if consecutive >= threshold and not notified:
+                if not muted:
+                    partial = "" if len(offline) == len(devs) else (
+                        f"，其中 {len(offline)}/{len(devs)} 个来源不可用"
+                    )
+                    events.append(
+                        Event(
+                            kind="device_offline",
+                            title=f"设备离线：{display}",
+                            message=(
+                                f"{display}（{devs[0].model or devs[0].name}）连续 {consecutive} 次检测"
+                                f"显示离线（阈值 {threshold} 次{partial}）。"
+                            ),
+                            detail={
+                                "did": devs[0].did, "key": key, "provider": provider,
+                                "count": consecutive, "sources": [d.did for d in devs],
+                            },
+                        )
+                    )
+                # 静音设备也标记已通知，避免取消静音后补发历史积压
+                notified = True
+        elif all_online:
+            if notified and not muted:
+                events.append(
+                    Event(
+                        kind="device_recovered",
+                        title=f"设备恢复在线：{display}",
+                        message=f"{display}（{devs[0].model or devs[0].name}）已恢复在线。",
+                        detail={"did": devs[0].did, "key": key, "provider": provider},
+                    )
+                )
+            consecutive = 0
+            notified = False
+        # 含 UNKNOWN 的混合状态：不推进计数，也不重置
+
+        if not dry_run:
+            state_text = (
+                "offline" if offline_now else ("online" if all_online else "unknown")
+            )
+            pending.append((STATE_PROVIDER, key, display, devs[0].model, state_text,
+                            consecutive, notified))
+            if len(devs) > 1:
+                for d in devs:
+                    skey = f"{key}|src:{d.did}"
+                    sprev = prev_states.get(skey)
+                    sc = int(sprev["consecutive_offline"]) if sprev else 0
+                    if d.state == DeviceState.OFFLINE:
+                        sc += 1
+                    elif d.state == DeviceState.ONLINE:
+                        sc = 0
+                    pending.append((STATE_PROVIDER, skey, self._display(d), d.model,
+                                    d.state.value, sc, False))
+        return events
+
+    def maybe_heartbeat(self, now: Optional[datetime] = None) -> list[Event]:
+        if not self.heartbeat_enabled or self.heartbeat_hours <= 0:
+            return []
+        now = now or datetime.now()
+        raw = self.storage.get_meta(META_LAST_HEARTBEAT)
+        if raw:
+            try:
+                last = datetime.fromisoformat(raw)
+                if (now - last).total_seconds() < self.heartbeat_hours * 3600:
+                    return []
+            except ValueError:
+                pass
+        self.storage.set_meta(META_LAST_HEARTBEAT, now.isoformat(timespec="seconds"))
+        return [
+            Event(
+                kind="heartbeat",
+                title="miNotifier 心跳",
+                message=f"服务正常运行，最近检测时间 {now.strftime('%Y-%m-%d %H:%M:%S')}。",
+            )
+        ]

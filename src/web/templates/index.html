@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}概览 · miNotifier{% endblock %}
+{% block content %}
+<h1>概览</h1>
+<div class="grid">
+  <div class="card">
+    <div class="muted">当前数据源</div>
+    <div class="stat" style="font-size:20px">{{ active }}</div>
+  </div>
+  <div class="card">
+    <div class="muted">认证状态</div>
+    <div class="stat" style="font-size:20px">
+      {% if token.has_token %}
+        {% if token.days_left is not none and token.days_left <= 7 %}
+          <span class="tag t-offline">剩余 {{ token.days_left }} 天</span>
+        {% else %}有效{% endif %}
+      {% else %}<span class="tag t-offline">未登录</span>{% endif %}
+    </div>
+    {% if token.expire_at %}<div class="muted" style="margin-top:6px">到期 {{ token.expire_at }}</div>{% endif %}
+  </div>
+  <div class="card">
+    <div class="muted">最近检测</div>
+    <div class="stat" style="font-size:20px">
+      {% if checks %}{{ checks[0].online }}/{{ checks[0].total }} 在线{% else %}暂无{% endif %}
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>最近检测趋势</h2>
+  {% if checks %}
+  <table>
+    <tr><th>时间</th><th>总数</th><th>在线</th><th>离线</th><th>状态</th></tr>
+    {% for c in checks %}
+    <tr>
+      <td>{{ c.checked_at.replace('T',' ')[:19] }}</td>
+      <td>{{ c.total }}</td><td>{{ c.online }}</td><td>{{ c.offline }}</td>
+      <td>
+        {% if c.error %}<span class="tag t-offline">检测失败</span>
+        {% elif c.degraded %}<span class="tag t-unknown">云端异常</span>
+        {% else %}<span class="tag t-online">正常</span>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<div class="muted">还没有检测记录，服务启动后会自动检测一次。</div>{% endif %}
+</div>
+
+<div class="card">
+  <h2>最近事件</h2>
+  {% if events %}
+  <table>
+    <tr><th>时间</th><th>类型</th><th>标题</th></tr>
+    {% for e in events %}
+    <tr><td>{{ e.ts.replace('T',' ')[:19] }}</td><td>{{ e.kind }}</td><td>{{ e.title }}</td></tr>
+    {% endfor %}
+  </table>
+  {% else %}<div class="muted">暂无事件。</div>{% endif %}
+</div>
+{% endblock %}

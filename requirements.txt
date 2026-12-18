@@ -1,0 +1,7 @@
+APScheduler==3.11.0
+PyYAML==6.0.2
+requests>=2.32.0
+Flask>=3.0.0
+Werkzeug>=3.0.0
+# 已验证 v5.0.0：接口签名与设备列表 isOnline / get_split_device / get_third_device 字段均可用
+mijiaAPI>=5.0.0,<6

@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}设备配置 · miNotifier{% endblock %}
+{% block content %}
+<h1>设备配置</h1>
+{% if error %}<div class="msg err">{{ error }}</div>{% endif %}
+<div class="msg info">配置存在「设备档案」中，按设备名匹配，切换数据源后自动沿用，无需重新配置。名称对不上的设备可在下方手动关联。</div>
+
+<div class="card">
+  <h2>设备列表（当前数据源：{{ active }}）
+    <a class="btn sm ghost" href="/devices?refresh=1" style="margin-left:10px">立即刷新</a>
+  </h2>
+  <div class="muted" style="margin-bottom:10px">列表来自最近一次检测结果；点「立即刷新」才会请求数据源。</div>
+  <table>
+    <tr><th>设备</th><th>分组</th><th>型号</th><th>状态</th><th>匹配</th><th>操作</th></tr>
+    {% for d in devices %}
+    {% set m = match_report|selectattr('did','equalto',d.did)|first %}
+    <tr>
+      <td>{{ d.raw.get('display_name') or d.name }}</td>
+      <td>{{ d.raw.get('group') or '-' }}</td>
+      <td>{{ d.model or '-' }}</td>
+      <td>
+        {% if d.state.value=='online' %}<span class="tag t-online">在线</span>
+        {% elif d.state.value=='offline' %}<span class="tag t-offline">离线</span>
+        {% else %}<span class="tag t-unknown">未知</span>{% endif %}
+      </td>
+      <td>
+        {% if m and m.match=='unmatched' %}<span class="tag t-offline">待关联</span>
+        {% elif m %}<span class="tag t-tag">{{ m.match }}</span>{% else %}-{% endif %}
+      </td>
+      <td>
+        {% if m %}
+        {# 设备名/did 来自云端，不可直接拼进 JS 字符串（存储型 XSS）。
+           用 tojson 序列化到 data-* 属性（单引号包裹，tojson 会把单引号转义），
+           由下方脚本统一绑定事件。#}
+        <button type="button" class="btn sm ghost btn-config"
+          data-args='{{ [d.did, d.name, m.profile_key or "", m.ignored, d.raw.get("offline_threshold"), d.raw.get("muted")]|tojson }}'>配置</button>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if not devices %}<div class="muted">没有检测到设备，请检查数据源配置。</div>{% endif %}
+</div>
+
+<div class="card">
+  <h2 id="form-title">编辑设备档案</h2>
+  <form id="profile-form">
+    <input type="hidden" name="did" id="f-did">
+    <label>档案标识（规范化名称，作为跨数据源主键）</label>
+    <input name="key" id="f-key" required>
+    <label>显示名称（别名）</label>
+    <input name="display_name" id="f-display">
+    <label>分组</label>
+    <input name="group" id="f-group" placeholder="例如：客厅">
+    <label>单设备离线阈值（留空用全局）</label>
+    <input name="offline_threshold" id="f-threshold" type="number" min="1">
+    <label>原始名称（用于匹配参考）</label>
+    <input name="raw_name" id="f-raw">
+    <div class="row" style="margin-top:12px">
+      <label style="margin:0"><input type="checkbox" name="ignored" id="f-ignored" style="width:auto"> 忽略此设备</label>
+      <label style="margin:0"><input type="checkbox" name="muted" id="f-muted" style="width:auto"> 静音告警</label>
+    </div>
+    <div class="row" style="margin-top:16px">
+      <button type="button" class="btn" onclick="saveProfile()">保存档案</button>
+      <button type="button" class="btn ghost" onclick="newProfile()">按设备名新建并关联</button>
+      <button type="button" class="btn danger" onclick="deleteProfile()">删除档案</button>
+    </div>
+  </form>
+  <div id="form-msg"></div>
+</div>
+
+<div class="card">
+  <h2>已有档案</h2>
+  {% if profiles %}
+  <table>
+    <tr><th>标识</th><th>显示名</th><th>分组</th><th>阈值</th><th>标记</th></tr>
+    {% for p in profiles %}
+    <tr>
+      <td><code>{{ p.canonical_key }}</code></td>
+      <td>{{ p.display_name }}</td><td>{{ p.group or '-' }}</td>
+      <td>{{ p.offline_threshold or '全局' }}</td>
+      <td>{% if p.ignored %}<span class="tag t-offline">忽略</span>{% endif %}
+          {% if p.muted %}<span class="tag t-unknown">静音</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<div class="muted">还没有档案。点击设备列表里的「配置」开始创建。</div>{% endif %}
+</div>
+{% endblock %}
+
+{% block script %}
+<script>
+function fillForm(did,name,key,ignored,threshold,muted){
+  document.getElementById('f-did').value=did;
+  document.getElementById('f-key').value=key||name;
+  document.getElementById('f-display').value=name;
+  document.getElementById('f-threshold').value=(threshold===null||threshold===undefined)?'':threshold;
+  document.getElementById('f-raw').value=name;
+  document.getElementById('f-ignored').checked=!!ignored;
+  document.getElementById('f-muted').checked=!!muted;
+  document.getElementById('form-title').textContent='编辑设备档案 · '+name;
+}
+// 事件统一绑定，参数经 data-args 以 JSON 传递，避免把设备名拼进 JS 源码
+document.querySelectorAll('.btn-config').forEach(function(b){
+  b.addEventListener('click',function(){
+    const a=JSON.parse(b.dataset.args);
+    fillForm(a[0],a[1],a[2],a[3],a[4],a[5]);
+  });
+});
+function show(j){ document.getElementById('form-msg').innerHTML =
+  '<div class="msg '+(j.ok?'ok':'err')+'">'+(j.message||'')+'</div>'; }
+function saveProfile(){
+  const f=new FormData(document.getElementById('profile-form'));
+  post('/api/profile/save',f,j=>{ show(j); if(j.ok) setTimeout(()=>location.reload(),600); });
+}
+function newProfile(){
+  const f=new FormData(document.getElementById('profile-form'));
+  post('/api/profile/new',f,j=>{ show(j); if(j.ok) setTimeout(()=>location.reload(),600); });
+}
+function deleteProfile(){
+  const key=document.getElementById('f-key').value;
+  if(!key) return;
+  post('/api/profile/delete',form({key:key}),j=>{ show(j); if(j.ok) setTimeout(()=>location.reload(),600); });
+}
+</script>
+{% endblock %}

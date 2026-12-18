@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}通知设置 · miNotifier{% endblock %}
+{% block content %}
+<h1>通知与检测设置</h1>
+{% if message %}<div class="msg ok">{{ message }}</div>{% endif %}
+
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<div class="card">
+  <h2>Bark 推送</h2>
+  <label><input type="checkbox" name="bark_enabled" {{ 'checked' if cfg.notify.bark.enabled }} style="width:auto"> 启用 Bark 推送</label>
+  <label>Bark Server（自建填自建地址，末尾不要斜杠）</label>
+  <input name="bark_server" value="{{ cfg.notify.bark.server }}">
+  <label>Bark Key（不回显，留空表示保持原值）</label>
+  <input name="bark_key" type="password" autocomplete="off"
+         placeholder="{{ '已配置，留空保持不变' if cfg.notify.bark.key else '设备 key' }}">
+  <label>分组</label>
+  <input name="bark_group" value="{{ cfg.notify.bark.group }}">
+</div>
+
+<div class="card">
+  <h2>检测判定</h2>
+  <label>连续离线次数阈值（达到才告警）</label>
+  <input name="offline_threshold" type="number" min="1" value="{{ cfg.detection.offline_threshold }}">
+  <label>云端故障离线比例阈值（0-1，超过则抑制逐台告警）</label>
+  <input name="cloud_failure_ratio" type="number" step="0.05" min="0.1" max="1" value="{{ cfg.detection.cloud_failure_ratio }}">
+  <label>启用云端故障抑制的最少设备数</label>
+  <input name="cloud_failure_min_devices" type="number" min="1" value="{{ cfg.detection.cloud_failure_min_devices }}">
+</div>
+
+<div class="card">
+  <h2>心跳</h2>
+  <label><input type="checkbox" name="heartbeat_enabled" {{ 'checked' if cfg.heartbeat.enabled }} style="width:auto"> 启用低频心跳（证明服务存活）</label>
+  <label>心跳间隔（小时）</label>
+  <input name="heartbeat_hours" type="number" step="1" min="1" value="{{ cfg.heartbeat.interval_hours }}">
+</div>
+
+<div><button type="submit" class="btn">保存设置</button></div>
+</form>
+{% endblock %}

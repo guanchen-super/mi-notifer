@@ -1,0 +1,331 @@
+"""SQLite 持久化：设备状态机、检测历史、事件历史、心跳时间"""
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Iterator, Optional
+
+from .models import CheckResult, Event
+
+log = logging.getLogger(__name__)
+
+
+class Storage:
+    def __init__(self, db_path: str, retention_days: int = 0):
+        self.db_path = Path(db_path).expanduser()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.retention_days = retention_days
+        self._init_schema()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """连接上下文：退出时提交/回滚并**关闭连接**。
+
+        原实现直接返回 Connection，调用方的 `with conn` 只会提交事务、
+        不会关闭连接，长时间运行会累积文件句柄。这里改为显式托管。
+        """
+        conn = sqlite3.connect(str(self.db_path), timeout=30)
+        conn.row_factory = sqlite3.Row
+        # WAL 允许读写并发（Web 读历史时不阻塞检测线程写入），
+        # busy_timeout 兜底锁竞争；journal_mode 对库持久生效，重复设置无副作用。
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS device_state (
+                    provider TEXT NOT NULL,
+                    did TEXT NOT NULL,
+                    name TEXT,
+                    model TEXT,
+                    state TEXT,
+                    consecutive_offline INTEGER DEFAULT 0,
+                    notified_offline INTEGER DEFAULT 0,
+                    updated_at TEXT,
+                    PRIMARY KEY (provider, did)
+                );
+                CREATE TABLE IF NOT EXISTS checks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    checked_at TEXT NOT NULL,
+                    total INTEGER,
+                    online INTEGER,
+                    offline INTEGER,
+                    unknown INTEGER,
+                    degraded INTEGER DEFAULT 0,
+                    error TEXT
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT,
+                    message TEXT,
+                    detail TEXT,
+                    notified INTEGER DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+                CREATE TABLE IF NOT EXISTS device_profiles (
+                    canonical_key TEXT PRIMARY KEY,
+                    display_name TEXT,
+                    group_name TEXT DEFAULT '',
+                    ignored INTEGER DEFAULT 0,
+                    offline_threshold INTEGER,
+                    muted INTEGER DEFAULT 0,
+                    raw_name TEXT DEFAULT '',
+                    created_at TEXT,
+                    updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS name_aliases (
+                    provider TEXT NOT NULL,
+                    did TEXT NOT NULL,
+                    source_name TEXT NOT NULL,
+                    canonical_key TEXT NOT NULL,
+                    created_at TEXT,
+                    PRIMARY KEY (provider, did)
+                );
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS users (
+                    username TEXT PRIMARY KEY,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT
+                );
+                """
+            )
+
+    # ---------- 设备状态机 ----------
+    def get_device_state(self, provider: str, did: str) -> Optional[dict]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM device_state WHERE provider=? AND did=?", (provider, did)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def all_device_states(self, provider: str) -> dict[str, dict]:
+        """一次取出某 provider 下的全部设备状态，避免逐台设备开连接（N+1）"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM device_state WHERE provider=?", (provider,)
+            ).fetchall()
+            return {r["did"]: dict(r) for r in rows}
+
+    def bulk_upsert_device_states(self, rows: list[tuple]) -> None:
+        """批量写设备状态，单连接 executemany。
+
+        行格式：(provider, did, name, model, state, consecutive_offline, notified_offline)
+        """
+        if not rows:
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO device_state
+                    (provider, did, name, model, state, consecutive_offline, notified_offline, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, did) DO UPDATE SET
+                    name=excluded.name, model=excluded.model, state=excluded.state,
+                    consecutive_offline=excluded.consecutive_offline,
+                    notified_offline=excluded.notified_offline,
+                    updated_at=excluded.updated_at
+                """,
+                [
+                    (p, d, n, m, s, int(c), 1 if nf else 0, now)
+                    for (p, d, n, m, s, c, nf) in rows
+                ],
+            )
+
+    # ---------- 检测历史 ----------
+    def record_check(self, result: CheckResult, degraded: bool) -> None:
+        unknown = result.total - result.online_count - len(result.offline_devices)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO checks (provider, checked_at, total, online, offline, unknown, degraded, error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    result.provider,
+                    result.checked_at.isoformat(timespec="seconds"),
+                    result.total,
+                    result.online_count,
+                    len(result.offline_devices),
+                    unknown,
+                    1 if degraded else 0,
+                    result.error,
+                ),
+            )
+
+    def recent_checks(self, provider: str, limit: int = 12) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM checks WHERE provider=? ORDER BY id DESC LIMIT ?", (provider, limit)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------- 事件 ----------
+    def record_event(self, event: Event, notified: bool) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO events (ts, kind, title, message, detail, notified) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    event.ts.isoformat(timespec="seconds"),
+                    event.kind,
+                    event.title,
+                    event.message,
+                    json.dumps(event.detail, ensure_ascii=False),
+                    1 if notified else 0,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def recent_events(self, limit: int = 30) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------- meta（心跳等） ----------
+    def get_meta(self, key: str) -> Optional[str]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    # ---------- 清理 ----------
+    def prune(self) -> None:
+        if self.retention_days <= 0:
+            return
+        cutoff = (datetime.now() - timedelta(days=self.retention_days)).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute("DELETE FROM checks WHERE checked_at < ?", (cutoff,))
+            conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+            # 设备状态同样会随设备删除/改名变成永久残留（档案级与 |src: 来源级行）。
+            # 活跃设备每轮检测都会刷新 updated_at，不受影响。
+            conn.execute(
+                "DELETE FROM device_state WHERE updated_at IS NULL OR updated_at < ?", (cutoff,)
+            )
+        log.debug("已清理 %s 天前的历史记录", self.retention_days)
+
+    # ---------- 设备档案 ----------
+    def all_profiles(self) -> list:
+        from .profiles import DeviceProfile
+
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM device_profiles ORDER BY group_name, display_name").fetchall()
+            return [DeviceProfile.from_row(r) for r in rows]
+
+    def save_profile(self, key: str, display_name: str, group: str, ignored: bool,
+                     offline_threshold: Optional[int], muted: bool, raw_name: str = "") -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO device_profiles
+                    (canonical_key, display_name, group_name, ignored, offline_threshold,
+                     muted, raw_name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(canonical_key) DO UPDATE SET
+                    display_name=excluded.display_name, group_name=excluded.group_name,
+                    ignored=excluded.ignored, offline_threshold=excluded.offline_threshold,
+                    muted=excluded.muted, raw_name=excluded.raw_name,
+                    updated_at=excluded.updated_at
+                """,
+                (key, display_name, group, 1 if ignored else 0, offline_threshold,
+                 1 if muted else 0, raw_name, now, now),
+            )
+
+    def delete_profile(self, key: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM device_profiles WHERE canonical_key=?", (key,))
+            conn.execute("DELETE FROM name_aliases WHERE canonical_key=?", (key,))
+
+    def save_name_alias(self, provider: str, did: str, source_name: str, canonical_key: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO name_aliases (provider, did, source_name, canonical_key, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(provider, did) DO UPDATE SET
+                    source_name=excluded.source_name,
+                    canonical_key=excluded.canonical_key
+                """,
+                (provider, did, source_name, canonical_key, datetime.now().isoformat(timespec="seconds")),
+            )
+
+    def all_name_aliases(self, provider: Optional[str] = None) -> list[dict]:
+        with self._connect() as conn:
+            if provider:
+                rows = conn.execute(
+                    "SELECT * FROM name_aliases WHERE provider=?", (provider,)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM name_aliases").fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------- 运行时设置（Web 配置，热生效） ----------
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    def all_settings(self) -> dict[str, str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            return {r["key"]: r["value"] for r in rows}
+
+    # ---------- 用户 ----------
+    def get_user(self, username: str) -> Optional[dict]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+            return dict(row) if row else None
+
+    def has_any_user(self) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone()
+            return row is not None
+
+    def save_user(self, username: str, password_hash: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(username) DO UPDATE SET password_hash=excluded.password_hash",
+                (username, password_hash, datetime.now().isoformat(timespec="seconds")),
+            )

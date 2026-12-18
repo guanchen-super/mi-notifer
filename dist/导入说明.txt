@@ -1,0 +1,7 @@
+方式A（推荐，无需本地Docker）：解压后上传到NAS，SSH进入目录，执行 sh deploy-on-nas.sh
+方式B：在有Docker的机器解压，执行 sh build-and-save.sh 生成 minotifier.tar，
+      在 Container Station -> 映像 -> 导入 上传该 tar
+注意：Intel/AMD 机型用 x86_64 镜像；ARM 机型（如 TS-228A/TS-133）必须在NAS上构建
+
+
+8c8538c6771243e959bf747d
