@@ -42,6 +42,9 @@ class Detector:
         # 每次恢复都把计数清零，下一次达到阈值又推一遍。冷却期内不重复告警，
         # 但计数照常累计——真离线在冷却结束后仍会正常推送。0 表示不启用。
         self.cooldown_minutes = float(det.get("recovery_cooldown_minutes", 30) or 0)
+        # 网关离线时其下子设备一并离线，合并成一条通知而不是逐台推。
+        # 留开关是因为各数据源的 parent_id 语义不完全一致，异常时可一键关掉。
+        self.suppress_children = bool(det.get("suppress_gateway_children", True))
         self.storage = storage
         self.resolver = ProfileResolver(storage)
         self._runtime = None
@@ -63,6 +66,9 @@ class Detector:
         self.cooldown_minutes = float(
             self._runtime.get("detection.recovery_cooldown_minutes", self.cooldown_minutes) or 0
         )
+        self.suppress_children = bool(
+            self._runtime.get("detection.suppress_gateway_children", self.suppress_children)
+        )
 
     def _aggregation_mode(self) -> str:
         """归一化为 all / any；无法识别的配置一律走保守的 all"""
@@ -80,6 +86,28 @@ class Detector:
     @staticmethod
     def _display(dev: Device) -> str:
         return str(dev.raw.get("display_name") or dev.name)
+
+    @staticmethod
+    def _offline_parents(devices: list[Device]) -> dict[str, Device]:
+        """找出「父设备（网关）本轮离线」的子设备：{子设备 did: 父设备}
+
+        网关一掉线，其下子设备必然全部显示离线。原来每台子设备各自判定、
+        各自推送，一个网关挂了就是 N 条通知连发（Bark 还可能因为连发被限流）。
+        cloud_degraded 的"大面积离线"比例只能兜住整网掉线的情况：挂 1 个网关
+        + 20 台 Wi-Fi 设备时 4/24=17%，远达不到 80% 阈值。
+        """
+        by_did = {d.did: d for d in devices}
+        out: dict[str, Device] = {}
+        for dev in devices:
+            parent_did = str(dev.parent_did or "")
+            if not parent_did or parent_did == dev.did:
+                continue
+            parent = by_did.get(parent_did)
+            # 父设备本身不在本次结果里（被档案忽略/已删除）时不做推断，
+            # 宁可多推一条，也不要因为父设备不可见就漏报真实离线。
+            if parent is not None and parent.state == DeviceState.OFFLINE:
+                out[dev.did] = parent
+        return out
 
     def _finish(self, result: CheckResult, events: list[Event], degraded: bool,
                 dry_run: bool = False) -> list[Event]:
@@ -185,29 +213,63 @@ class Detector:
         #    一次检测内所有来源合并成一组（同一档案 = 同一台设备），
         #    这样多来源不会互相覆盖计数，也不会一轮里既报离线又报恢复。
         groups: dict[str, list[Device]] = {}
+        suppressed: list[Device] = []
+        offline_parents = self._offline_parents(result.devices) if self.suppress_children else {}
         for dev in result.devices:
+            if dev.did in offline_parents:
+                suppressed.append(dev)
+                continue
             groups.setdefault(self._group_key(dev), []).append(dev)
+        # 供报告层标注"这些设备是被网关拖下水的"
+        result.raw["suppressed_children"] = {
+            self._display(d): self._display(offline_parents[d.did]) for d in suppressed
+        }
+        if suppressed:
+            log.info("%d 台子设备因父设备离线被合并告警（父设备：%s）", len(suppressed),
+                     "、".join(sorted({self._display(p) for p in offline_parents.values()})))
+        children_count: dict[str, int] = {}
+        for parent in offline_parents.values():
+            children_count[parent.did] = children_count.get(parent.did, 0) + 1
 
         prev_states = self.storage.all_device_states(STATE_PROVIDER)
-        pending: list[tuple] = []
+        pending: dict[str, tuple] = {}
         for key, devs in groups.items():
             events.extend(
-                self._evaluate_group(key, devs, result.provider, prev_states, pending, dry_run)
+                self._evaluate_group(key, devs, result.provider, prev_states, pending,
+                                     dry_run, children_count.get(devs[0].did, 0))
             )
+        # 被抑制的子设备只刷新在线状态，不动计数与已通知标记：
+        # 网关离线不是子设备自身的故障。网关恢复后若子设备仍离线，
+        # 下一轮就会重新正常计数并告警，不会被这次抑制永久吞掉。
+        if not dry_run:
+            for dev in suppressed:
+                key = self._group_key(dev)
+                if key in pending:
+                    continue  # 同一档案另有未被抑制的来源，以它的判定为准
+                prev = prev_states.get(key) or {}
+                pending[key] = (
+                    STATE_PROVIDER, key, self._display(dev), dev.model, dev.state.value,
+                    int(prev.get("consecutive_offline") or 0),
+                    bool(prev.get("notified_offline")),
+                    prev.get("recovered_at"),
+                )
         if not dry_run and pending:
-            self.storage.bulk_upsert_device_states(pending)
+            self.storage.bulk_upsert_device_states(list(pending.values()))
 
         return self._finish(result, events, degraded=False, dry_run=dry_run)
 
     def _evaluate_group(self, key: str, devs: list[Device], provider: str,
-                        prev_states: dict, pending: list[tuple],
-                        dry_run: bool = False) -> list[Event]:
+                        prev_states: dict, pending: dict,
+                        dry_run: bool = False, child_offline: int = 0) -> list[Event]:
         """对"一台设备"（一个档案下的全部来源）做一次判定
 
         状态行分两级：
           key                档案级：连续离线次数 + 已通知标记（判定与去重都在这里）
           key|src:{did}      来源级：各来源自己的连续离线次数（仅供诊断，多来源时才写）
         单来源时两级合一，仍沿用旧的 key，历史数据无需迁移。
+
+        child_offline：本设备作为网关时，其下有多少台子设备因它离线被抑制，
+        合并进同一条通知里说明，避免用户以为子设备漏报了。
         """
         events: list[Event] = []
         prev = prev_states.get(key)
@@ -239,17 +301,24 @@ class Detector:
                     partial = "" if len(offline) == len(devs) else (
                         f"，其中 {len(offline)}/{len(devs)} 个来源不可用"
                     )
+                    # 网关离线时把子设备数量并进来：它们已被抑制、不会单独推送，
+                    # 不说明的话用户会以为那几台设备没被检测到。
+                    children = (
+                        f"，其下 {child_offline} 台子设备一并离线（已合并，不单独通知）"
+                        if child_offline else ""
+                    )
                     events.append(
                         Event(
                             kind="device_offline",
                             title=f"设备离线：{display}",
                             message=(
                                 f"{display}（{devs[0].model or devs[0].name}）连续 {consecutive} 次检测"
-                                f"显示离线（阈值 {threshold} 次{partial}）。"
+                                f"显示离线（阈值 {threshold} 次{partial}）{children}。"
                             ),
                             detail={
                                 "did": devs[0].did, "key": key, "provider": provider,
                                 "count": consecutive, "sources": [d.did for d in devs],
+                                "children_offline": child_offline,
                             },
                         )
                     )
@@ -279,8 +348,8 @@ class Detector:
             state_text = (
                 "offline" if offline_now else ("online" if all_online else "unknown")
             )
-            pending.append((STATE_PROVIDER, key, display, devs[0].model, state_text,
-                            consecutive, notified, recovered_at))
+            pending[key] = (STATE_PROVIDER, key, display, devs[0].model, state_text,
+                            consecutive, notified, recovered_at)
             if len(devs) > 1:
                 for d in devs:
                     skey = f"{key}|src:{d.did}"
@@ -290,8 +359,8 @@ class Detector:
                         sc += 1
                     elif d.state == DeviceState.ONLINE:
                         sc = 0
-                    pending.append((STATE_PROVIDER, skey, self._display(d), d.model,
-                                    d.state.value, sc, False, None))
+                    pending[skey] = (STATE_PROVIDER, skey, self._display(d), d.model,
+                                     d.state.value, sc, False, None)
         return events
 
     def _in_cooldown(self, recovered_at) -> bool:

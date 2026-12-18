@@ -22,7 +22,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from ..app_context import AppContext
-from ..models import Event
+from ..models import Event, event_label
 from ..notifiers.bark import BarkNotifier, validate_bark_key, validate_bark_server
 from ..profiles import canonical_name, strip_noise
 
@@ -35,6 +35,47 @@ log = logging.getLogger(__name__)
 _LOGIN_FAILS: dict[str, list[float]] = defaultdict(list)
 _LOGIN_WINDOW = 300  # 秒
 _LOGIN_MAX_FAILS = 5
+
+HISTORY_PAGE_SIZE = 50
+
+
+def _sparkline(series: list[dict], width: float = 100.0, height: float = 30.0) -> dict:
+    """把在线率序列转成 SVG 折线坐标（坐标系 0..width × 0..height）。
+
+    不引外部图表库：CSP 里 script-src 是 'self'，为一个折线放开外部脚本源
+    不值得，而且页面本来就离线可用。
+    """
+    if len(series) < 2:
+        return {"points": "", "area": "", "min": 0.0, "max": 1.0,
+                "actual_min": 0.0, "actual_max": 0.0,
+                "first": 0.0, "last": 0.0, "ok": False}
+    ratios = [float(s.get("ratio") or 0.0) for s in series]
+    lo, hi = min(ratios), max(ratios)
+    # 波动很小时把 y 轴压到至少 10% 的跨度，否则一条几乎水平的线
+    # 会被放大成剧烈震荡，看着像大面积掉线。
+    if hi - lo < 0.1:
+        mid = (hi + lo) / 2
+        lo, hi = max(0.0, mid - 0.05), min(1.0, mid + 0.05)
+        if hi - lo < 1e-6:
+            lo, hi = 0.0, 1.0
+    step = width / (len(ratios) - 1)
+    # 上下各留 0.6 的边距：全在线时折线会正好压在画布上边缘，
+    # 描边一半被裁掉，看起来像断线
+    pad = 0.6
+    inner = height - pad * 2
+    pts = [
+        f"{i * step:.2f},{height - pad - (r - lo) / (hi - lo) * inner:.2f}"
+        for i, r in enumerate(ratios)
+    ]
+    points = " ".join(pts)
+    return {
+        "points": points,
+        "area": f"0,{height} {points} {width:.2f},{height}",
+        "min": lo, "max": hi,
+        "actual_min": min(ratios), "actual_max": max(ratios),
+        "first": ratios[0], "last": ratios[-1],
+        "ok": True,
+    }
 
 
 def create_app(ctx: AppContext) -> Flask:
@@ -73,6 +114,9 @@ def create_app(ctx: AppContext) -> Flask:
         app.json.ensure_ascii = False
     except AttributeError:  # 兼容旧版 Flask
         app.config["JSON_AS_ASCII"] = False
+
+    # 事件类型的中文名：页面与推送共用一份映射，避免两边文案不一致
+    app.jinja_env.globals["event_label"] = event_label
 
     # ---------- CSRF 防护 ----------
     # 会话内一次性 Token：页面渲染时注入（meta/隐藏域/fetch 头），POST 必须回传。
@@ -244,6 +288,10 @@ def create_app(ctx: AppContext) -> Flask:
         checks = ctx.storage.recent_checks(active, limit=12)
         events = ctx.storage.recent_events(limit=10)
         token = ctx.login_service.token_info()
+        # 趋势窗口：白名单取值，非法值一律回退 24 小时
+        hours = {"24": 24, "72": 72, "168": 168}.get(request.args.get("trend", "24"), 24)
+        series = ctx.storage.check_series(active, hours=hours, points=48)
+        consumables, consumables_at = ctx.consumables_view()
         return render_template(
             "index.html",
             user=session.get("user"),
@@ -252,6 +300,11 @@ def create_app(ctx: AppContext) -> Flask:
             events=events,
             token=token,
             is_checking=ctx.is_checking,
+            trend_hours=hours,
+            trend_points=len(series),
+            spark=_sparkline(series),
+            consumables=consumables,
+            consumables_at=consumables_at,
         )
 
     # ---------- 设备配置 ----------
@@ -453,6 +506,9 @@ def create_app(ctx: AppContext) -> Flask:
             # 否则取消勾选永远保存不上。
             pending.append(("bark_enabled", request.form.get("bark_enabled") == "on"))
             pending.append(("heartbeat_enabled", request.form.get("heartbeat_enabled") == "on"))
+            pending.append(("consumable_enabled", request.form.get("consumable_enabled") == "on"))
+            pending.append(("suppress_gateway_children",
+                            request.form.get("suppress_gateway_children") == "on"))
             # 服务地址要校验协议头，并统一去掉末尾斜杠（拼接 key 时会多出 //）
             if "bark_server" in request.form:
                 server = request.form["bark_server"].strip()
@@ -501,6 +557,7 @@ def create_app(ctx: AppContext) -> Flask:
             _num("cloud_failure_ratio", "云端故障离线比例", float, 0.1, 1.0)
             _num("cloud_failure_min_devices", "云端故障抑制最少设备数", int, 1, 1000)
             _num("heartbeat_hours", "心跳间隔", float, 1, 720)
+            _num("consumable_threshold", "耗材剩余百分比阈值", int, 1, 100)
 
             # 全部校验通过才落盘。原实现先写开关、再校验数值，
             # 数值填错时页面提示"保存失败"，但开关其实已经被改掉了。
@@ -541,6 +598,57 @@ def create_app(ctx: AppContext) -> Flask:
         }), 502
 
     # ---------- 报告与历史 ----------
+    @app.route("/history")
+    @login_required
+    def history():
+        """事件历史：可按类型、关键字、时间范围筛选。
+
+        推送失败补发、抖动冷却这些机制都靠 events 表，但原来除了首页最近
+        10 条和报告页之外没有入口，"告警到底送到没有"根本查不到。
+        """
+        kind = request.args.get("kind", "").strip()
+        keyword = request.args.get("q", "").strip()[:60]
+        try:
+            days = int(request.args.get("days", "7"))
+        except (TypeError, ValueError):
+            days = 7
+        if days not in (1, 7, 30, 90):
+            days = 7
+        try:
+            page = int(request.args.get("page", "1"))
+        except (TypeError, ValueError):
+            page = 1
+        page = max(1, page)
+
+        def load(target: int) -> tuple[list, int]:
+            return ctx.storage.query_events(
+                kind=kind, keyword=keyword, days=days, page=target,
+                page_size=HISTORY_PAGE_SIZE,
+            )
+
+        rows, total = load(page)
+        pages = max(1, (total + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE)
+        if page > pages:
+            # 删库或翻到越界页时回到最后一页，而不是给一张空表
+            page = pages
+            rows, total = load(page)
+        active = ctx.runtime.active_provider()
+        series = ctx.storage.check_series(active, hours=min(days * 24, 168), points=60)
+        return render_template(
+            "history.html",
+            user=session.get("user"),
+            rows=rows,
+            total=total,
+            kinds=ctx.storage.event_kinds(days=days),
+            kind=kind,
+            keyword=keyword,
+            days=days,
+            page=page,
+            pages=pages,
+            spark=_sparkline(series),
+            trend_points=len(series),
+        )
+
     @app.route("/report")
     @login_required
     def report():

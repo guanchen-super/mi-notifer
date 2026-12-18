@@ -200,6 +200,46 @@ class Storage:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def check_series(self, provider: str, hours: int = 24, points: int = 48) -> list[dict]:
+        """按时间分桶的检测历史，供趋势折线使用（每桶取最后一次检测）
+
+        5 分钟一次 × 7 天 = 2000+ 条记录，直接画会糊成噪声，也会让页面传输
+        体积失控，所以先按时间归到固定数量的桶里。
+        """
+        hours = max(1, int(hours))
+        points = max(2, min(120, int(points)))
+        since = (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT checked_at, total, online, offline, degraded, error FROM checks "
+                "WHERE provider=? AND checked_at >= ? ORDER BY checked_at ASC",
+                (provider, since),
+            ).fetchall()
+        if not rows:
+            return []
+        start = datetime.fromisoformat(rows[0]["checked_at"])
+        end = datetime.fromisoformat(rows[-1]["checked_at"])
+        width = max((end - start).total_seconds(), 1.0) / points
+        buckets: dict[int, dict] = {}
+        for row in rows:
+            try:
+                ts = datetime.fromisoformat(row["checked_at"])
+            except (ValueError, TypeError):
+                continue
+            idx = min(int((ts - start).total_seconds() / width), points - 1)
+            total = int(row["total"] or 0)
+            online = int(row["online"] or 0)
+            buckets[idx] = {
+                "at": row["checked_at"],
+                "total": total,
+                "online": online,
+                "offline": int(row["offline"] or 0),
+                "ratio": (online / total) if total else 0.0,
+                "degraded": bool(row["degraded"]),
+                "error": bool(row["error"]),
+            }
+        return [buckets[k] for k in sorted(buckets)]
+
     # ---------- 事件 ----------
     def record_event(self, event: Event, notified: bool) -> int:
         with self._connect() as conn:
@@ -222,6 +262,49 @@ class Storage:
                 "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def query_events(self, kind: str = "", keyword: str = "", days: int = 7,
+                     page: int = 1, page_size: int = 50) -> tuple[list[dict], int]:
+        """事件历史分页查询，返回 (当前页数据, 符合条件的总数)
+
+        WHERE 子句只由本函数拼装固定片段，用户输入一律走参数绑定。
+        """
+        where: list[str] = []
+        args: list = []
+        if kind:
+            where.append("kind = ?")
+            args.append(kind)
+        if keyword:
+            where.append("(title LIKE ? OR message LIKE ?)")
+            like = f"%{keyword}%"
+            args.extend([like, like])
+        if days > 0:
+            since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+            where.append("ts >= ?")
+            args.append(since)
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        page = max(1, int(page))
+        page_size = max(1, min(200, int(page_size)))
+        with self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) AS c FROM events{clause}", args
+            ).fetchone()["c"]
+            rows = conn.execute(
+                f"SELECT * FROM events{clause} ORDER BY id DESC LIMIT ? OFFSET ?",
+                [*args, page_size, (page - 1) * page_size],
+            ).fetchall()
+        return [dict(r) for r in rows], int(total)
+
+    def event_kinds(self, days: int = 0) -> list[dict]:
+        """按类型统计事件条数，用于历史页的筛选下拉（顺带显示各类型有多少条）"""
+        sql = "SELECT kind, COUNT(*) AS c FROM events"
+        args: list = []
+        if days > 0:
+            sql += " WHERE ts >= ?"
+            args.append((datetime.now() - timedelta(days=days)).isoformat(timespec="seconds"))
+        sql += " GROUP BY kind ORDER BY c DESC"
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, args).fetchall()]
 
     def pending_notifications(self, within_minutes: int = 30, limit: int = 20) -> list[dict]:
         """最近一段时间内未成功送达的事件，供下一轮检测重发。

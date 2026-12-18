@@ -52,6 +52,14 @@
   .msg.info { background:#eef3ff; color:var(--brand); }
   .qr { width:220px; height:220px; border:1px solid var(--line); }
   pre { white-space:pre-wrap; word-break:break-word; font-size:13px; line-height:1.7; }
+  /* 内联 SVG 折线：宽度自适应，高度固定；preserveAspectRatio=none 时靠
+     vector-effect 保持线宽不被横向拉伸 */
+  .spark { width:100%; height:96px; display:block; margin-top:12px; }
+  .pager { display:flex; gap:10px; align-items:center; margin-top:14px; }
+  .pager a, .pager span { font-size:13px; }
+  .filters { display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; }
+  .filters label { margin:0 0 4px; }
+  .filters input, .filters select { max-width:200px; }
 </style>
 </head>
 <body>
@@ -63,6 +71,7 @@
     <a href="{{ url_for('datasource') }}" class="{{ 'active' if request.endpoint=='datasource' else '' }}">数据源</a>
     <a href="{{ url_for('login_mijia') }}" class="{{ 'active' if request.endpoint=='login_mijia' else '' }}">扫码登录</a>
     <a href="{{ url_for('notify') }}" class="{{ 'active' if request.endpoint=='notify' else '' }}">通知设置</a>
+    <a href="{{ url_for('history') }}" class="{{ 'active' if request.endpoint=='history' else '' }}">事件历史</a>
     <a href="{{ url_for('report') }}" class="{{ 'active' if request.endpoint=='report' else '' }}">报告</a>
     <a href="{{ url_for('account') }}" class="{{ 'active' if request.endpoint=='account' else '' }}">账号</a>
   </div>

@@ -80,3 +80,63 @@ class ProviderSpec:
     description: str
     need_login: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+# 事件类型的中文名：页面与推送文案共用，未知类型原样显示
+EVENT_LABELS = {
+    "device_offline": "设备离线",
+    "device_recovered": "设备恢复",
+    "cloud_degraded": "云端异常",
+    "cloud_recovered": "云端恢复",
+    "provider_error": "数据源故障",
+    "provider_recovered": "数据源恢复",
+    "heartbeat": "心跳",
+    "auth_expiring": "登录到期",
+    "consumable_low": "耗材不足",
+}
+
+
+def event_label(kind: str) -> str:
+    return EVENT_LABELS.get(str(kind or ""), str(kind or ""))
+
+
+@dataclass
+class Consumable:
+    """一项耗材/电池的剩余状况
+
+    字段对应米家 /v2/home/standard_consumable_items 的 details：
+    value 是剩余百分比字符串，state 是 1充足/2未知/3不足/4耗尽，
+    left_time 是剩余小时数。type_name 目前只有 "battery" 一种取值。
+    """
+
+    did: str
+    device: str
+    name: str
+    percent: Optional[int] = None
+    left_days: Optional[float] = None
+    state: int = 0
+    is_battery: bool = False
+    online: bool = True
+
+    @property
+    def depleted(self) -> bool:
+        return self.state == 4
+
+    @property
+    def low(self) -> bool:
+        return self.state == 3
+
+    def describe(self) -> str:
+        """一行人类可读描述，用于推送正文"""
+        if self.depleted:
+            status = "已耗尽"
+        elif self.low:
+            status = "已不足"
+        elif self.percent is not None:
+            status = f"剩余 {self.percent}%"
+        else:
+            status = "状态未知"
+        if self.left_days is not None and 0 <= self.left_days < 999:
+            left = "不足 1 天" if self.left_days < 1 else f"约 {int(self.left_days)} 天"
+            status += f"（{left}）"
+        return f"{self.device} · {self.name}：{status}"

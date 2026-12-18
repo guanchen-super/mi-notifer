@@ -69,6 +69,7 @@ class Reporter:
 
         lines.append("")
         lines.append("## 离线设备")
+        suppressed = result.raw.get("suppressed_children") or {}
         if result.offline_devices:
             lines.append("")
             lines.append("| 设备 | 分组 | 型号 | DID | 归属网关 |")
@@ -76,8 +77,17 @@ class Reporter:
             for d in result.offline_devices:
                 display = d.raw.get("display_name") or d.name
                 group = d.raw.get("group") or "-"
+                mark = "（网关离线）" if display in suppressed else ""
                 lines.append(
-                    f"| {display} | {group} | {d.model or '-'} | `{d.did}` | {d.parent_did or '-'} |"
+                    f"| {display}{mark} | {group} | {d.model or '-'} | `{d.did}` | {d.parent_did or '-'} |"
+                )
+            if suppressed:
+                # 网关离线时其下子设备必然一起离线，这些已被合并进网关的告警里，
+                # 报告里要说明，否则看起来像是"检测到了却没推送"。
+                lines.append("")
+                lines.append(
+                    f"> 其中 {len(suppressed)} 台子设备因其网关离线一并显示离线，"
+                    "已合并到网关的告警中，不单独通知。"
                 )
         else:
             lines.append("")

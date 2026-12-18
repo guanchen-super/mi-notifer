@@ -27,7 +27,40 @@
 </div>
 
 <div class="card">
-  <h2>最近检测趋势</h2>
+  <div class="row" style="justify-content:space-between">
+    <h2 style="margin:0">在线率趋势</h2>
+    <div class="row" style="gap:6px">
+      {% for w, label in [(24, '24 小时'), (72, '3 天'), (168, '7 天')] %}
+      <a class="btn sm {{ '' if trend_hours == w else 'ghost' }}"
+         href="{{ url_for('index', trend=w) }}">{{ label }}</a>
+      {% endfor %}
+    </div>
+  </div>
+  {% if spark.ok %}
+  <svg class="spark" viewBox="0 0 100 30" preserveAspectRatio="none"
+       role="img" aria-label="在线率趋势">
+    <polygon points="{{ spark.area }}" fill="rgba(51,112,255,.12)"/>
+    <polyline points="{{ spark.points }}" fill="none" stroke="var(--brand)"
+              stroke-width="1.5" vector-effect="non-scaling-stroke"
+              stroke-linejoin="round"/>
+  </svg>
+  <div class="row" style="justify-content:space-between;margin-top:8px">
+    <span class="muted">当前在线率 {{ '%.0f'|format(spark.last * 100) }}%</span>
+    <span class="muted">
+      最低 {{ '%.0f'|format(spark.actual_min * 100) }}%　
+      最高 {{ '%.0f'|format(spark.actual_max * 100) }}%　
+      共 {{ trend_points }} 个采样点
+    </span>
+  </div>
+  {% else %}
+  <div class="muted" style="margin-top:12px">
+    最近 {{ trend_hours }} 小时的检测记录不足两个点，暂时画不出趋势；服务运行一段时间后会自动积累。
+  </div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>最近 12 次检测</h2>
   {% if checks %}
   <table>
     <tr><th>时间</th><th>总数</th><th>在线</th><th>离线</th><th>状态</th></tr>
@@ -47,14 +80,55 @@
 </div>
 
 <div class="card">
-  <h2>最近事件</h2>
+  <div class="row" style="justify-content:space-between">
+    <h2 style="margin:0">最近事件</h2>
+    <a class="btn sm ghost" href="{{ url_for('history') }}">查看全部</a>
+  </div>
   {% if events %}
   <table>
-    <tr><th>时间</th><th>类型</th><th>标题</th></tr>
+    <tr><th>时间</th><th>类型</th><th>标题</th><th>送达</th></tr>
     {% for e in events %}
-    <tr><td>{{ e.ts.replace('T',' ')[:19] }}</td><td>{{ e.kind }}</td><td>{{ e.title }}</td></tr>
+    <tr>
+      <td>{{ e.ts.replace('T',' ')[:19] }}</td>
+      <td>{{ event_label(e.kind) }}</td>
+      <td>{{ e.title }}</td>
+      <td>
+        {% if e.notified %}<span class="tag t-online">已送达</span>
+        {% else %}<span class="tag t-unknown">未送达</span>{% endif %}
+      </td>
+    </tr>
     {% endfor %}
   </table>
   {% else %}<div class="muted">暂无事件。</div>{% endif %}
 </div>
+
+{% if consumables %}
+<div class="card">
+  <h2>耗材与电池</h2>
+  <table>
+    <tr><th>设备</th><th>耗材</th><th>剩余</th><th>预计可用</th></tr>
+    {% for c in consumables %}
+    <tr>
+      <td>{{ c.device }}</td>
+      <td>{{ c.name }}{% if c.is_battery and c.name != '电池' %} <span class="tag t-tag">电池</span>{% endif %}</td>
+      <td>
+        {% if c.state == 4 %}<span class="tag t-offline">已耗尽</span>
+        {% elif c.state == 3 %}<span class="tag t-offline">不足</span>
+        {% elif c.percent is not none %}{{ c.percent }}%
+        {% else %}<span class="muted">未知</span>{% endif %}
+      </td>
+      <td>
+        {% if c.left_days is not none and c.left_days < 999 %}
+          {{ '%.0f'|format(c.left_days) }} 天
+        {% else %}<span class="muted">-</span>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  <div class="muted" style="margin-top:8px">
+    数据来自米家云端，每天 09:00 刷新一次{% if consumables_at %}（最近 {{ consumables_at.strftime('%m-%d %H:%M') }}）{% endif %}。
+    剩余低于阈值时会推送提醒，阈值在「通知设置」里调整。
+  </div>
+</div>
+{% endif %}
 {% endblock %}

@@ -26,6 +26,7 @@ ENV_MAP: dict[str, tuple[str, type]] = {
     "TZ": ("detection.timezone", str),
     "OFFLINE_THRESHOLD": ("detection.offline_threshold", int),
     "RECOVERY_COOLDOWN_MINUTES": ("detection.recovery_cooldown_minutes", int),
+    "SUPPRESS_GATEWAY_CHILDREN": ("detection.suppress_gateway_children", bool),
     "CLOUD_FAILURE_RATIO": ("detection.cloud_failure_ratio", float),
     "CLOUD_FAILURE_MIN_DEVICES": ("detection.cloud_failure_min_devices", int),
     "HEARTBEAT_ENABLED": ("heartbeat.enabled", bool),
@@ -37,6 +38,8 @@ ENV_MAP: dict[str, tuple[str, type]] = {
     "BARK_SERVER": ("notify.bark.server", str),
     "BARK_KEY": ("notify.bark.key", str),
     "BARK_GROUP": ("notify.bark.group", str),
+    "CONSUMABLE_ENABLED": ("notify.consumable.enabled", bool),
+    "CONSUMABLE_THRESHOLD": ("notify.consumable.threshold", int),
     "LOG_LEVEL": ("log_level", str),
 }
 
@@ -146,6 +149,9 @@ def validate(cfg: dict) -> list[str]:
         problem = validate_bark_key(str(_safe_get(cfg, "notify.bark.key", "") or ""))
         if problem:
             errors.append(problem)
+    c_threshold = _safe_get(cfg, "notify.consumable.threshold", 20)
+    if not isinstance(c_threshold, int) or not 1 <= c_threshold <= 100:
+        errors.append("notify.consumable.threshold 必须是 1~100 的整数（剩余百分比）")
     return errors
 
 

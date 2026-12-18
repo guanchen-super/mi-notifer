@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import threading
 from datetime import datetime
@@ -11,7 +12,7 @@ from typing import Optional
 from . import config as cfgmod
 from .detector import Detector
 from .login_service import LoginService
-from .models import CheckResult, Event
+from .models import CheckResult, Consumable, Event
 from .notifiers import build_notifiers
 from .profiles import ProfileResolver
 from .reporter import Reporter
@@ -43,6 +44,8 @@ class AppContext:
         self._check_running = False
         self._devices_cache: list = []
         self._devices_cache_at: Optional[datetime] = None
+        self._consumables_cache: list = []
+        self._consumables_at: Optional[datetime] = None
         self._last_prune_at: Optional[datetime] = None
 
         self.login_service = self._make_login_service()
@@ -154,6 +157,86 @@ class AppContext:
             self.storage.record_event(event, notified=sent)
         except Exception:
             log.exception("认证提醒落库失败")
+
+    # 同一天内同一批耗材只提醒一次：meta 里存「日期 + 集合指纹」
+    CONSUMABLE_META = "consumable_reminded"
+
+    def check_consumables(self, notify: bool = True) -> list[Consumable]:
+        """每日一次：耗材/电池剩余不足时推送。
+
+        米家这个接口是按家庭遍历的（一个账号几个家庭就是几次请求），
+        所以只能低频调用，不能跟着 5 分钟一轮的检测跑。
+        """
+        cfg = self.runtime.snapshot()
+        options = ((cfg.get("notify") or {}).get("consumable") or {})
+        if not options.get("enabled", True):
+            return []
+        if self.runtime.active_provider() != "mijia_cloud":
+            return []
+        threshold = int(options.get("threshold", 20) or 0)
+        try:
+            items = self.build_provider().fetch_consumables()
+        except Exception:
+            # 耗材拉取失败不影响设备离线检测，也不该每天推一条报错
+            log.exception("拉取耗材信息失败，本轮跳过")
+            return []
+        # 已不足/已耗尽的排最前，其余按剩余百分比升序，页面直接照序展示
+        items = sorted(
+            items,
+            key=lambda c: (0 if c.state in (3, 4) else 1,
+                           c.percent if c.percent is not None else 999),
+        )
+        with self._lock:
+            self._consumables_cache = list(items)
+            self._consumables_at = datetime.now()
+        if not items:
+            return []
+
+        # state 是米家给的权威判定（3 不足 / 4 耗尽）；百分比只作补充。
+        # 离线设备的数据可能是很久以前的快照，除已耗尽外不参与告警，避免天天重推。
+        low = [
+            c for c in items
+            if c.depleted
+            or (c.online and (c.low or (c.percent is not None and c.percent <= threshold)))
+        ]
+        if not low:
+            return []
+
+        signature = hashlib.md5(
+            "|".join(sorted(f"{c.did}:{c.name}:{c.percent}" for c in low)).encode()
+        ).hexdigest()
+        stamp = f"{datetime.now().strftime('%Y-%m-%d')}#{signature}"
+        if self.storage.get_meta(self.CONSUMABLE_META) == stamp:
+            return low  # 今天已经提醒过同一批，别重复推
+        if not notify:
+            return low
+        self.storage.set_meta(self.CONSUMABLE_META, stamp)
+
+        lines = [c.describe() for c in low]
+        message = "；".join(lines[:8])
+        if len(lines) > 8:
+            message += f"；另有 {len(lines) - 8} 项"
+        event = Event(
+            kind="consumable_low",
+            title=f"{len(low)} 项耗材需要更换",
+            message=message + "。可在米家 App「设备耗材」中查看或重置。",
+            detail={"items": [c.describe() for c in low]},
+        )
+        sent = False
+        for notifier in build_notifiers(cfg):
+            if notifier.should_send(event) and notifier.send(event):
+                sent = True
+                break
+        try:
+            self.storage.record_event(event, notified=sent)
+        except Exception:
+            log.exception("耗材提醒落库失败")
+        log.info("已推送耗材提醒：%d 项（送达=%s）", len(low), sent)
+        return low
+
+    def consumables_view(self) -> tuple[list[Consumable], Optional[datetime]]:
+        with self._lock:
+            return list(self._consumables_cache), self._consumables_at
 
     def run_check(self, notify: bool = True, dry_run: bool = False) -> tuple[CheckResult, list[Event], str]:
         """执行一次检测。

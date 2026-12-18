@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from ..models import CheckResult, ProviderSpec
+from ..models import CheckResult, Consumable, ProviderSpec
 
 
 class DeviceProvider(ABC):
@@ -18,3 +18,10 @@ class DeviceProvider(ABC):
     def login(self) -> bool:
         """需要交互式登录的数据源实现此方法；返回是否执行了登录"""
         return False
+
+    def fetch_consumables(self) -> list[Consumable]:
+        """拉取耗材/电池剩余状况。
+
+        非必需能力：不支持的数据源返回空列表即可，上层只在数据源声明支持时调用。
+        """
+        return []

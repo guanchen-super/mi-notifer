@@ -55,6 +55,12 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
         except Exception as exc:
             log.exception("自动续期任务异常：%s", exc)
 
+    def consumable_job() -> None:
+        try:
+            ctx.check_consumables()
+        except Exception as exc:
+            log.exception("耗材检查任务异常：%s", exc)
+
     scheduler = BackgroundScheduler(timezone=tz)
     scheduler.add_job(job, trigger=trigger, id="check", max_instances=1, coalesce=True)
     # 每天凌晨检查一次米家 token 有效期：剩 7 天内尝试免扫码续期，
@@ -64,8 +70,16 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
         trigger=CronTrigger.from_crontab("0 4 * * *", timezone=tz),
         id="refresh_token", max_instances=1, coalesce=True,
     )
+    # 耗材/电池预警放早上 9 点：这个接口按家庭遍历，米家有频控，
+    # 只能低频调用，不能挂到 5 分钟一轮的检测上。
+    scheduler.add_job(
+        consumable_job,
+        trigger=CronTrigger.from_crontab("0 9 * * *", timezone=tz),
+        id="check_consumables", max_instances=1, coalesce=True,
+    )
     scheduler.start()
     refresh_job()  # 启动时也检查一次，避免部署完要等一整天
+    consumable_job()  # 同理；同一天同一批耗材只提醒一次，重启不会重复推
     job()  # 启动即检测一次
     return scheduler
 

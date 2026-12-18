@@ -11,10 +11,46 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..models import CheckResult, Device, DeviceState, ProviderSpec
+from ..models import CheckResult, Consumable, Device, DeviceState, ProviderSpec
 from .base import DeviceProvider
 
 log = logging.getLogger(__name__)
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_percent(value: Any) -> int | None:
+    """value 是"剩余百分比"字符串（"45" 表示还剩 45%）
+
+    解析不出来时返回 None，让这一项不参与阈值判断——宁可漏报一项，
+    也不要因为把 "状态未知" 当成 0% 而天天推送。
+    """
+    if value is None:
+        return None
+    text = str(value).strip().rstrip("%")
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    if number < 0:
+        return None
+    return int(round(min(number, 100)))
+
+
+def _to_days(hours: Any) -> float | None:
+    """left_time 单位是小时；转成天数供"约 N 天"展示"""
+    try:
+        value = float(str(hours).strip())
+    except (TypeError, ValueError):
+        return None
+    if value < 0:
+        return None
+    return value / 24.0
 
 
 def _to_bool(value: Any) -> DeviceState:
@@ -127,3 +163,41 @@ class MijiaCloudProvider(DeviceProvider):
                 )
             )
         log.info("拉取到 %d 台米家设备（云端）", len(result.devices))
+
+    def fetch_consumables(self) -> list[Consumable]:
+        """拉取耗材/电池剩余状况。
+
+        米家接口 /v2/home/standard_consumable_items 按家庭返回，库已经做了遍历。
+        一次请求会覆盖全部家庭，所以调用方必须限频（默认每天一次），
+        不能跟着 5 分钟一轮的检测跑——米家对这类接口有频控。
+        """
+        api = self._get_api()
+        items = api.get_consumable_items() or []
+        out: list[Consumable] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            did = str(item.get("did") or "")
+            device = str(item.get("name") or did)
+            details = item.get("details")
+            # 库在"单耗材"时已经把 list 折成 dict，多耗材时仍是 list
+            if isinstance(details, dict):
+                details = [details]
+            if not isinstance(details, list):
+                continue
+            for detail in details:
+                if not isinstance(detail, dict):
+                    continue
+                out.append(Consumable(
+                    did=did,
+                    device=device,
+                    name=str(detail.get("description")
+                             or detail.get("consumable_type") or "耗材"),
+                    percent=_to_percent(detail.get("value")),
+                    left_days=_to_days(detail.get("left_time")),
+                    state=_to_int(detail.get("state")),
+                    is_battery=str(detail.get("type_name") or "").strip().lower() == "battery",
+                    online=bool(item.get("is_online", True)),
+                ))
+        log.info("拉取到 %d 项耗材信息", len(out))
+        return out

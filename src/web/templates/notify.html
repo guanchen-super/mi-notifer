@@ -34,6 +34,25 @@
   <input name="cloud_failure_ratio" type="number" step="0.05" min="0.1" max="1" value="{{ cfg.detection.cloud_failure_ratio }}">
   <label>启用云端故障抑制的最少设备数</label>
   <input name="cloud_failure_min_devices" type="number" min="1" value="{{ cfg.detection.cloud_failure_min_devices }}">
+  <label style="margin-top:16px"><input type="checkbox" name="suppress_gateway_children" {{ 'checked' if cfg.detection.get('suppress_gateway_children', true) }} style="width:auto"> 网关离线时合并其下子设备的告警</label>
+  <div class="muted" style="line-height:1.7">
+    开启后网关掉线只推一条通知（正文注明影响了 N 台子设备），不再逐台刷屏；
+    子设备的离线计数在网关恢复后重新累计，不会吞掉真实故障。
+    各数据源的父子关系字段语义不一致时，可以关掉它回到逐台告警。
+  </div>
+</div>
+
+<div class="card">
+  <h2>耗材与电池</h2>
+  {% set cons = (cfg.notify.get('consumable') or {}) %}
+  <label><input type="checkbox" name="consumable_enabled" {{ 'checked' if cons.get('enabled', true) }} style="width:auto"> 每天检查一次耗材/电池余量</label>
+  <label>剩余百分比阈值（低于该值就提醒）</label>
+  <input name="consumable_threshold" type="number" min="1" max="100"
+         value="{{ cons.get('threshold', 20) }}">
+  <div class="muted" style="margin-top:10px;line-height:1.7">
+    仅对米家云数据源生效，每天 09:00 拉取一次（该接口按家庭遍历，米家有频控，不能跟检测同频）。<br>
+    米家已标记为「不足 / 耗尽」的耗材无论百分比多少都会提醒；同一天同一批耗材只提醒一次，重启不会重复推送。
+  </div>
 </div>
 
 <div class="card">
