@@ -6,6 +6,15 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# python:3.12-slim 基于 debian bookworm-slim，默认**不含** tzdata。
+# 只设 TZ 环境变量没有用：glibc 需要 /usr/share/zoneinfo 才能解析时区，
+# 否则容器内 datetime.now() 一律按 UTC 走，报告/事件/心跳时间全部早 8 小时。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata \
+    && ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime \
+    && echo "${TZ}" > /etc/timezone \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 

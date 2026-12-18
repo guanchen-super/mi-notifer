@@ -64,6 +64,21 @@ def _default_web_port() -> int:
         return 8080
 
 
+def _warn_notify_config(ctx: AppContext) -> None:
+    """启动时就把 Bark 配置问题指出来。
+
+    原来只有第一次推送失败时日志里才有 HTTP 400，用户得自己猜是 key 填错、
+    还是占位文案没替换。这里提前校验格式，日志里直接说清楚。
+    """
+    if not ctx.runtime.get("notify.bark.enabled"):
+        return
+    from .notifiers.bark import validate_bark_key
+
+    problem = validate_bark_key(str(ctx.runtime.get("notify.bark.key", "") or ""))
+    if problem:
+        log.error("Bark 推送配置无效：%s；请修正 BARK_KEY 或在后台「通知设置」重新填写", problem)
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="米家设备在线检测、报告与通知服务")
     parser.add_argument("--config", help="配置文件路径")
@@ -92,6 +107,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 2
         print("配置校验通过")
         return 0
+
+    # --validate 已由 config.validate 报过同一问题，其余模式在这里提示一次
+    _warn_notify_config(ctx)
 
     if args.login:
         # 命令行模式直接走库的终端二维码流程，不依赖未启动的 Web 后台

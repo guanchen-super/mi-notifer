@@ -22,7 +22,9 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from ..app_context import AppContext
-from ..profiles import canonical_name
+from ..models import Event
+from ..notifiers.bark import BarkNotifier, validate_bark_key, validate_bark_server
+from ..profiles import canonical_name, strip_noise
 
 SECRET_KEY_SETTING = "web_secret_key"
 SETUP_TOKEN_SETTING = "web_setup_token"
@@ -143,6 +145,15 @@ def create_app(ctx: AppContext) -> Flask:
         @wraps(fn)
         def wrapper(*args, **kwargs):
             if not session.get("user"):
+                # 接口必须返回 401 JSON：若像页面一样 302 到 /login，fetch 会自动
+                # 跟随重定向拿到登录页 HTML，前端 r.json() 抛错，只能提示"请求失败"，
+                # 用户看到的是"服务挂了"，实际只是会话过期。
+                if request.path.startswith("/api/"):
+                    return jsonify({
+                        "ok": False,
+                        "need_login": True,
+                        "message": "登录已失效，请重新登录",
+                    }), 401
                 return redirect(url_for("login"))
             return fn(*args, **kwargs)
 
@@ -153,10 +164,18 @@ def create_app(ctx: AppContext) -> Flask:
     def login():
         need_setup = not ctx.storage.has_any_user()
         error = ""
+        notice = ""
+        if request.method == "GET":
+            # 改密码后 / 会话过期后都会被前端带到这里，给一句明确的原因
+            if request.args.get("changed"):
+                notice = "密码已修改，请用新密码重新登录"
+            elif request.args.get("expired"):
+                notice = "登录已过期，请重新登录"
         if request.method == "POST":
             if login_blocked():
                 error = "尝试次数过多，请稍后再试"
-                return render_template("login.html", need_setup=need_setup, error=error), 429
+                return render_template("login.html", need_setup=need_setup,
+                                       error=error, notice=notice), 429
             username = request.form.get("username", "").strip()
             password = request.form.get("password", "")
             if need_setup:
@@ -180,12 +199,42 @@ def create_app(ctx: AppContext) -> Flask:
                     return redirect(url_for("index"))
                 note_login_failure()
                 error = "用户名或密码错误"
-        return render_template("login.html", need_setup=need_setup, error=error)
+        return render_template("login.html", need_setup=need_setup,
+                               error=error, notice=notice)
 
     @app.route("/logout", methods=["POST"])
     def logout():
         session.pop("user", None)
         return redirect(url_for("login"))
+
+    @app.route("/account", methods=["GET", "POST"])
+    @login_required
+    def account():
+        """修改后台密码。
+
+        首次启动设置密码之后，原来没有任何入口能改（只能删库重建），
+        这里补上，并在改完强制重新登录——旧会话可能已经在别处泄露。
+        """
+        error = ""
+        if request.method == "POST":
+            username = str(session.get("user") or "")
+            old = request.form.get("old_password", "")
+            new = request.form.get("new_password", "")
+            confirm = request.form.get("confirm_password", "")
+            row = ctx.storage.get_user(username)
+            if not row or not check_password_hash(row["password_hash"], old):
+                error = "原密码不正确"
+            elif len(new) < 8:
+                error = "新密码至少 8 位"
+            elif new != confirm:
+                error = "两次输入的新密码不一致"
+            elif new == old:
+                error = "新密码不能与原密码相同"
+            else:
+                ctx.storage.save_user(username, generate_password_hash(new))
+                session.clear()
+                return redirect(url_for("login", changed=1))
+        return render_template("account.html", user=session.get("user"), error=error)
 
     # ---------- 仪表盘 ----------
     @app.route("/")
@@ -298,6 +347,49 @@ def create_app(ctx: AppContext) -> Flask:
             ctx.storage.save_name_alias(active, did, name, key)
         return jsonify({"ok": True, "key": key, "message": "已新建档案并关联"})
 
+    @app.route("/api/profile/auto-link", methods=["POST"])
+    @login_required
+    def api_profile_auto_link():
+        """把「待关联」设备一次性建档案并关联。
+
+        设备一多，逐台点「配置」很不现实；而且同名设备（"客厅灯" 与
+        "客厅灯 亮度"）手工建两个档案会把离线计数拆散。这里优先复用
+        已存在的主名档案（strip_noise 结果），没有再新建。
+        """
+        active = ctx.runtime.active_provider()
+        devices, err = ctx.devices_view(force_refresh=False)
+        if not devices:
+            return jsonify({
+                "ok": False,
+                "message": err or "设备列表为空，请先执行一次检测或在设备页点「立即刷新」",
+            }), 400
+        devices_copy = copy.deepcopy(devices)
+        _, report = ctx.resolver.apply(devices_copy)
+        profiles = {p.canonical_key for p in ctx.storage.all_profiles()}
+        linked = created = 0
+        for item in report:
+            if item.get("match") != "unmatched" or not item.get("did"):
+                continue
+            name = str(item.get("name") or "")
+            key = canonical_name(name)
+            if not key:
+                continue
+            main = strip_noise(name)
+            if main in profiles:
+                key = main  # 复用同主名档案，避免拆散计数
+            elif key not in profiles:
+                ctx.storage.save_profile(key, name, "", False, None, False, name)
+                profiles.add(key)
+                created += 1
+            ctx.storage.save_name_alias(active, str(item["did"]), name, key)
+            linked += 1
+        if not linked:
+            return jsonify({"ok": True, "linked": 0, "created": 0, "message": "没有待关联设备"})
+        return jsonify({
+            "ok": True, "linked": linked, "created": created,
+            "message": f"已关联 {linked} 台设备，其中新建档案 {created} 个",
+        })
+
     # ---------- 数据源切换 ----------
     @app.route("/datasource", methods=["GET", "POST"])
     @login_required
@@ -361,13 +453,30 @@ def create_app(ctx: AppContext) -> Flask:
             # 否则取消勾选永远保存不上。
             pending.append(("bark_enabled", request.form.get("bark_enabled") == "on"))
             pending.append(("heartbeat_enabled", request.form.get("heartbeat_enabled") == "on"))
-            for key in ("bark_server", "bark_group"):
-                if key in request.form:
-                    pending.append((key, request.form[key].strip()))
-            # Bark key 是敏感信息：页面不回显，留空表示保持原值，避免误清空
+            # 服务地址要校验协议头，并统一去掉末尾斜杠（拼接 key 时会多出 //）
+            if "bark_server" in request.form:
+                server = request.form["bark_server"].strip()
+                problem = validate_bark_server(server)
+                if problem:
+                    errors.append(problem)
+                else:
+                    pending.append(("bark_server", server.rstrip("/")))
+            if "bark_group" in request.form:
+                pending.append(("bark_group", request.form["bark_group"].strip()))
+            # Bark key 是敏感信息：页面不回显，留空表示保持原值，避免误清空。
+            # 非空时必须先过格式校验——上次那个 400 就是 .env 里留着占位文案，
+            # 页面照样提示"已保存"，直到检测推送失败才发现。
             bark_key = request.form.get("bark_key", "").strip()
             if bark_key:
-                pending.append(("bark_key", bark_key))
+                problem = validate_bark_key(bark_key)
+                if problem:
+                    errors.append(problem)
+                else:
+                    pending.append(("bark_key", bark_key))
+            elif request.form.get("bark_enabled") == "on" and not ctx.runtime.get("notify.bark.key"):
+                # 勾了启用但从来没填过 key：Bark 实际不会发出任何通知，
+                # 页面却显示"已保存"，用户会以为告警正常。
+                errors.append("已启用 Bark 但还没有填写 key，请先填入设备 key")
 
             def _num(key: str, label: str, cast, lo: float, hi: float) -> None:
                 """数值项校验：坏值直接报错，不再静默存进 settings 表"""
@@ -402,6 +511,33 @@ def create_app(ctx: AppContext) -> Flask:
                 message = "配置已保存，下一次检测起生效"
         cfg = ctx.runtime.snapshot()
         return render_template("notify.html", user=session.get("user"), cfg=cfg, message=message)
+
+    @app.route("/api/notify/test", methods=["POST"])
+    @login_required
+    def api_notify_test():
+        """立即发送一条测试通知，并把 Bark 的失败原因原样回显。
+
+        Bark 的 400（key 无效 / 设备不存在）原因只写在响应体里，
+        原来只能去翻容器日志，排障成本很高。
+        """
+        bark_cfg = (ctx.runtime.snapshot().get("notify") or {}).get("bark") or {}
+        if not bark_cfg.get("enabled"):
+            return jsonify({"ok": False, "message": "Bark 推送未启用：先勾选「启用 Bark 推送」并保存"}), 400
+        problem = validate_bark_key(str(bark_cfg.get("key") or ""))
+        if problem:
+            return jsonify({"ok": False, "message": problem}), 400
+        notifier = BarkNotifier(bark_cfg)
+        event = Event(kind="heartbeat", title="miNotifier 测试通知",
+                      message="收到这条说明 Bark 配置正确，可忽略。")
+        if notifier.send(event):
+            return jsonify({
+                "ok": True,
+                "message": f"已发送（{notifier.server}，分组 {notifier.group}），请查看手机通知",
+            })
+        return jsonify({
+            "ok": False,
+            "message": "发送失败：" + (notifier.last_error or "未知原因，请查看容器日志"),
+        }), 502
 
     # ---------- 报告与历史 ----------
     @app.route("/report")

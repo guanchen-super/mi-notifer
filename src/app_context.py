@@ -43,6 +43,7 @@ class AppContext:
         self._check_running = False
         self._devices_cache: list = []
         self._devices_cache_at: Optional[datetime] = None
+        self._last_prune_at: Optional[datetime] = None
 
         self.login_service = self._make_login_service()
 
@@ -128,8 +129,18 @@ class AppContext:
                     except Exception:
                         log.exception("事件落库失败：%s", event.kind)
 
-            if notify and not dry_run:
-                self.storage.prune()
+            # 历史清理与"是否推送"无关：只要有真实检测（非预览）就该执行。
+            # 原条件是 notify and not dry_run，CLI 里 notify=False 的非预览调用
+            # 永远不会清理。这里再按小时节流，避免每 5 分钟扫一次历史表。
+            if not dry_run:
+                now = datetime.now()
+                if (self._last_prune_at is None
+                        or (now - self._last_prune_at).total_seconds() >= 3600):
+                    try:
+                        self.storage.prune()
+                        self._last_prune_at = now
+                    except Exception:
+                        log.exception("历史清理失败，不影响本轮检测")
             with self._lock:
                 self._last_result = result
                 self._last_events = events

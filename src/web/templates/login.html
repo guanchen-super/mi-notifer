@@ -12,12 +12,14 @@
  input{width:100%;padding:10px;border:1px solid #e5e6eb;border-radius:6px;font-size:14px;box-sizing:border-box;}
  button{width:100%;margin-top:20px;padding:10px;background:#3370ff;color:#fff;border:0;border-radius:6px;font-size:14px;cursor:pointer;}
  .err{background:#fdecec;color:#d92b2b;padding:8px 10px;border-radius:6px;font-size:13px;margin-bottom:12px;}
+ .info{background:#eef3ff;color:#3370ff;padding:8px 10px;border-radius:6px;font-size:13px;margin-bottom:12px;}
 </style>
 </head>
 <body>
 <div class="box">
   <h1>miNotifier</h1>
   <div class="sub">{{ '首次使用，请设置登录密码' if need_setup else '设备在线监控后台' }}</div>
+  {% if notice %}<div class="info">{{ notice }}</div>{% endif %}
   {% if error %}<div class="err">{{ error }}</div>{% endif %}
   <form method="post">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

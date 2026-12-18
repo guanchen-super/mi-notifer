@@ -137,8 +137,14 @@ def validate(cfg: dict) -> list[str]:
             f"provider.home_assistant.aggregation 必须是 "
             f"{AGGREGATION_ALL} 或 {AGGREGATION_ANY}，当前为 {agg!r}"
         )
-    if _safe_get(cfg, "notify.bark.enabled") and not _safe_get(cfg, "notify.bark.key"):
-        errors.append("已启用 Bark 但未提供 key，请用 BARK_KEY 环境变量提供")
+    if _safe_get(cfg, "notify.bark.enabled"):
+        # 格式校验与 Web 保存、启动日志共用同一套规则，避免三处各写一份正则后漂移。
+        # 函数内导入：bark.py 依赖 models，顶层导入会把配置层和通知层绑死。
+        from .notifiers.bark import validate_bark_key
+
+        problem = validate_bark_key(str(_safe_get(cfg, "notify.bark.key", "") or ""))
+        if problem:
+            errors.append(problem)
     return errors
 
 

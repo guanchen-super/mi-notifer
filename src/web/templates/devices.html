@@ -8,8 +8,10 @@
 <div class="card">
   <h2>设备列表（当前数据源：{{ active }}）
     <a class="btn sm ghost" href="/devices?refresh=1" style="margin-left:10px">立即刷新</a>
+    <button type="button" class="btn sm ghost" id="auto-link" style="margin-left:6px">一键关联待关联</button>
   </h2>
-  <div class="muted" style="margin-bottom:10px">列表来自最近一次检测结果；点「立即刷新」才会请求数据源。</div>
+  <div class="muted" style="margin-bottom:10px">列表来自最近一次检测结果；点「立即刷新」才会请求数据源。「一键关联」会为待关联设备按名称建档案并关联，已存在的同名档案直接复用。</div>
+  <div id="link-msg"></div>
   <table>
     <tr><th>设备</th><th>分组</th><th>型号</th><th>状态</th><th>匹配</th><th>操作</th></tr>
     {% for d in devices %}
@@ -107,8 +109,13 @@ document.querySelectorAll('.btn-config').forEach(function(b){
     fillForm(a[0],a[1],a[2],a[3],a[4],a[5]);
   });
 });
-function show(j){ document.getElementById('form-msg').innerHTML =
-  '<div class="msg '+(j.ok?'ok':'err')+'">'+(j.message||'')+'</div>'; }
+function show(j){
+  const d=document.createElement('div');
+  d.className='msg '+(j.ok?'ok':'err');
+  // 服务端消息按纯文本插入（统一走 createElement，不再拼 innerHTML）
+  d.textContent=j.message||'';
+  document.getElementById('form-msg').replaceChildren(d);
+}
 function saveProfile(){
   const f=new FormData(document.getElementById('profile-form'));
   post('/api/profile/save',f,j=>{ show(j); if(j.ok) setTimeout(()=>location.reload(),600); });
@@ -122,5 +129,18 @@ function deleteProfile(){
   if(!key) return;
   post('/api/profile/delete',form({key:key}),j=>{ show(j); if(j.ok) setTimeout(()=>location.reload(),600); });
 }
+document.getElementById('auto-link').addEventListener('click', function(){
+  const btn=this;
+  btn.dataset.busyText=btn.textContent;
+  btn.disabled=true; btn.textContent='关联中…';
+  post('/api/profile/auto-link', new FormData(), j=>{
+    btn.disabled=false; btn.textContent=btn.dataset.busyText;
+    const d=document.createElement('div');
+    d.className='msg '+(j.ok?'ok':'err');
+    d.textContent=j.message||(j.ok?'完成':'操作失败');
+    document.getElementById('link-msg').replaceChildren(d);
+    if(j.ok && j.linked) setTimeout(()=>location.reload(),1000);
+  });
+});
 </script>
 {% endblock %}

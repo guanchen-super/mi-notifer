@@ -16,6 +16,11 @@
          placeholder="{{ '已配置，留空保持不变' if cfg.notify.bark.key else '设备 key' }}">
   <label>分组</label>
   <input name="bark_group" value="{{ cfg.notify.bark.group }}">
+  <div class="row" style="margin-top:14px">
+    <button type="button" class="btn ghost" id="test-bark">发送测试通知</button>
+    <span class="muted">用已保存的配置发送；改了 key 请先保存再测</span>
+  </div>
+  <div id="test-msg"></div>
 </div>
 
 <div class="card">
@@ -37,4 +42,22 @@
 
 <div><button type="submit" class="btn">保存设置</button></div>
 </form>
+{% endblock %}
+
+{% block script %}
+<script>
+document.getElementById('test-bark').addEventListener('click', function(){
+  const btn=this;
+  btn.dataset.busyText=btn.textContent;
+  btn.disabled=true; btn.textContent='发送中…';
+  post('/api/notify/test', new FormData(), j=>{
+    btn.disabled=false; btn.textContent=btn.dataset.busyText;
+    const d=document.createElement('div');
+    d.className='msg '+(j.ok?'ok':'err');
+    // 失败原因来自 Bark 响应体，按纯文本插入
+    d.textContent=j.message||(j.ok?'已发送':'发送失败');
+    document.getElementById('test-msg').replaceChildren(d);
+  });
+});
+</script>
 {% endblock %}

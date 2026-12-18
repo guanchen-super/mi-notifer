@@ -329,3 +329,11 @@ class Storage:
                 "ON CONFLICT(username) DO UPDATE SET password_hash=excluded.password_hash",
                 (username, password_hash, datetime.now().isoformat(timespec="seconds")),
             )
+
+    def delete_all_users(self) -> None:
+        """清空账号表：忘记密码时的唯一恢复手段（后台无找回入口）。
+
+        清空后 has_any_user() 为 False，首次访问会重新走初始化流程并打印新令牌。
+        """
+        with self._connect() as conn:
+            conn.execute("DELETE FROM users")

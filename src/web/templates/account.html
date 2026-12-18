@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}账号 · miNotifier{% endblock %}
+{% block content %}
+<h1>账号设置</h1>
+{% if error %}<div class="msg err">{{ error }}</div>{% endif %}
+
+<div class="card">
+  <h2>修改登录密码</h2>
+  <div class="muted" style="margin-bottom:10px">
+    当前账号：{{ user }}。修改成功后当前会话会退出，需要用新密码重新登录。
+  </div>
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>原密码</label>
+    <input name="old_password" type="password" required autocomplete="current-password">
+    <label>新密码（至少 8 位）</label>
+    <input name="new_password" type="password" minlength="8" required autocomplete="new-password">
+    <label>确认新密码</label>
+    <input name="confirm_password" type="password" minlength="8" required autocomplete="new-password">
+    <div style="margin-top:16px"><button type="submit" class="btn">修改密码</button></div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>忘记密码怎么办</h2>
+  <div class="muted">
+    后台没有找回入口（不接邮件/短信）。若确实无法登录，可在 NAS 上重建账号表：
+    <pre>docker exec -it minotifier python -c "from src.storage import Storage; from src.config import load_config; Storage(load_config()['report']['db_path']).delete_all_users()"</pre>
+    删除后重启容器，首次访问会重新要求设置密码（并重新打印初始化令牌）。
+  </div>
+</div>
+{% endblock %}

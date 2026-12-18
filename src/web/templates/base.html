@@ -64,6 +64,7 @@
     <a href="{{ url_for('login_mijia') }}" class="{{ 'active' if request.endpoint=='login_mijia' else '' }}">扫码登录</a>
     <a href="{{ url_for('notify') }}" class="{{ 'active' if request.endpoint=='notify' else '' }}">通知设置</a>
     <a href="{{ url_for('report') }}" class="{{ 'active' if request.endpoint=='report' else '' }}">报告</a>
+    <a href="{{ url_for('account') }}" class="{{ 'active' if request.endpoint=='account' else '' }}">账号</a>
   </div>
   <div class="spacer"></div>
   <div class="user">{{ user }} ·
@@ -82,9 +83,26 @@ function post(url, data, cb) {
   const t=document.querySelector('meta[name="csrf-token"]');
   return fetch(url, {method:'POST', body:data,
     headers: t ? {'X-CSRF-Token': t.content} : {}})
-    .then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
+    .then(r=>{
+      // 会话过期时后端对接口返回 401（页面才走 302）。直接回登录页并说明原因，
+      // 不要落到下面的通用错误分支——那会让用户以为服务挂了。
+      if(r.status===401){
+        location.href='/login?expired=1';
+        throw new Error('need-login');
+      }
+      // 失败响应体里通常带 {ok:false,message:"具体原因"}（例如 Bark 的 HTTP 400），
+      // 读出来交给 cb 展示，比统一提示"请求失败"有用得多。
+      return r.json().catch(()=>null).then(j=>{
+        if(j && typeof j==='object'){
+          if(j.ok===undefined) j.ok=r.ok;
+          return j;
+        }
+        return {ok:false, message:'服务返回 HTTP '+r.status+'，请查看容器日志'};
+      });
+    })
     .then(j=>{ cb(j); })
     .catch(e=>{
+      if(String(e && e.message)==='need-login') return;  // 正在跳登录页，不必再报错
       // 网络中断 / 非 JSON 响应（如 500）也必须把界面恢复，
       // 否则「立即检测」这类先禁用按钮的操作会永久卡在"检测中…"。
       console.error('请求失败', e);
