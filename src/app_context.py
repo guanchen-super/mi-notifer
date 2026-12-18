@@ -68,6 +68,93 @@ class AppContext:
 
         return build_provider(self.runtime.snapshot())
 
+    def _precheck_auth(self) -> Optional[CheckResult]:
+        """米家云认证缺失/过期时直接给出可操作的错误。
+
+        原实现会先请求云端，失败后只得到"接口不可用"这种模糊错误，
+        用户看不出问题出在"要重新扫码"。这里提前拦下，省掉一次必然失败的请求。
+        """
+        if self.runtime.active_provider() != "mijia_cloud":
+            return None
+        info = self.login_service.token_info()
+        if not info.get("has_token"):
+            message = "米家云认证文件无法读取，请到后台「扫码登录」重新扫码"
+            if not info.get("error"):
+                message = "米家云尚未登录：请到后台「扫码登录」用米家 App 扫码"
+            return CheckResult(provider="mijia_cloud", checked_at=datetime.now(), error=message)
+        days = info.get("days_left")
+        if days is not None and days <= 0:
+            return CheckResult(
+                provider="mijia_cloud", checked_at=datetime.now(),
+                error="米家云认证已过期：请到后台「扫码登录」重新扫码",
+            )
+        return None
+
+    def _retry_pending(self, notifiers) -> None:
+        """重发上一轮没送达的事件（Bark 5xx、手机断网等）。
+
+        原来推送失败就永久丢失：事件只记进库，而库里没有查看入口，
+        等于告警丢了用户也无从得知。限定 30 分钟窗口与条数，避免重发旧告警。
+        """
+        try:
+            rows = self.storage.pending_notifications()
+        except Exception:
+            log.exception("读取待重发事件失败")
+            return
+        for row in rows:
+            event = Event(
+                kind=str(row["kind"] or ""),
+                title=str(row["title"] or ""),
+                message=str(row["message"] or ""),
+            )
+            for notifier in notifiers:
+                if notifier.should_send(event) and notifier.send(event):
+                    try:
+                        self.storage.mark_event_notified(int(row["id"]))
+                    except Exception:
+                        log.exception("标记补发成功的事件失败")
+                    log.info("已补发此前未送达的事件：%s", event.title)
+                    break
+
+    def auto_refresh_token(self) -> None:
+        """每日检查米家 token：临期尝试免扫码续期，失败则推送一次提醒。
+
+        米家 token 通常 30 天有效，过期后所有检测都会失败。续期逻辑本身
+        已经做了"先校验再落盘"，这里只负责在合适的时候触发它。
+        """
+        if self.runtime.active_provider() != "mijia_cloud":
+            return
+        info = self.login_service.token_info()
+        days = info.get("days_left")
+        if not info.get("has_token") or days is None or days > 7:
+            return
+        result = self.login_service.refresh_token()
+        if result.get("refreshed"):
+            log.info("米家 token 自动续期成功，剩余 %s 天", result.get("days_left"))
+            return
+        log.warning("米家 token 自动续期失败：%s", result.get("message"))
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self.storage.get_meta("auth_reminded") == today:
+            return  # 同一天只提醒一次，避免每次调度都推
+        self.storage.set_meta("auth_reminded", today)
+        event = Event(
+            kind="auth_expiring",
+            title="米家登录即将失效",
+            message=(
+                f"登录凭证剩余 {days} 天，自动续期未成功。"
+                "请到后台「扫码登录」页重新扫码，否则到期后所有检测都会失败。"
+            ),
+        )
+        sent = False
+        for notifier in build_notifiers(self.runtime.snapshot()):
+            if notifier.should_send(event) and notifier.send(event):
+                sent = True
+                break
+        try:
+            self.storage.record_event(event, notified=sent)
+        except Exception:
+            log.exception("认证提醒落库失败")
+
     def run_check(self, notify: bool = True, dry_run: bool = False) -> tuple[CheckResult, list[Event], str]:
         """执行一次检测。
 
@@ -80,19 +167,21 @@ class AppContext:
                 raise RuntimeError("已有检测任务运行中")
             self._check_running = True
         try:
-            try:
-                provider = self.build_provider()
-                result = provider.fetch()
-            except Exception as exc:
-                # 数据源构造/拉取本身抛异常（如切到 HA 但未填 token）时，
-                # 原实现只写日志、不产生事件、不推送，等于静默失败。
-                # 这里转成带 error 的 CheckResult，走统一判定链推送。
-                log.exception("构造或拉取数据源失败")
-                result = CheckResult(
-                    provider=str(self.runtime.active_provider()),
-                    checked_at=datetime.now(),
-                    error=f"数据源初始化失败：{type(exc).__name__}: {exc}",
-                )
+            result = self._precheck_auth()
+            if result is None:
+                try:
+                    provider = self.build_provider()
+                    result = provider.fetch()
+                except Exception as exc:
+                    # 数据源构造/拉取本身抛异常（如切到 HA 但未填 token）时，
+                    # 原实现只写日志、不产生事件、不推送，等于静默失败。
+                    # 这里转成带 error 的 CheckResult，走统一判定链推送。
+                    log.exception("构造或拉取数据源失败")
+                    result = CheckResult(
+                        provider=str(self.runtime.active_provider()),
+                        checked_at=datetime.now(),
+                        error=f"数据源初始化失败：{type(exc).__name__}: {exc}",
+                    )
 
             # 缓存原始设备列表（档案映射前），供 Web 设备页复用，避免每次开页都请求云端。
             # 只有拉取成功才覆盖：失败时 result.devices 为空，直接覆盖会把设备页清空。
@@ -117,6 +206,9 @@ class AppContext:
             # notifiers 在循环外只构建一次：snapshot() 每次都全量读 settings 表，
             # 放在循环内会按事件数重复查库。
             notifiers = build_notifiers(self.runtime.snapshot()) if notify else []
+            # 先补发上一轮没送达的告警，再处理本轮新事件
+            if notifiers and not dry_run:
+                self._retry_pending(notifiers)
             for event in events:
                 sent = False
                 for notifier in notifiers:

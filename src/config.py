@@ -25,6 +25,7 @@ ENV_MAP: dict[str, tuple[str, type]] = {
     "CHECK_CRON": ("detection.cron", str),
     "TZ": ("detection.timezone", str),
     "OFFLINE_THRESHOLD": ("detection.offline_threshold", int),
+    "RECOVERY_COOLDOWN_MINUTES": ("detection.recovery_cooldown_minutes", int),
     "CLOUD_FAILURE_RATIO": ("detection.cloud_failure_ratio", float),
     "CLOUD_FAILURE_MIN_DEVICES": ("detection.cloud_failure_min_devices", int),
     "HEARTBEAT_ENABLED": ("heartbeat.enabled", bool),

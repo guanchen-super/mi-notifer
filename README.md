@@ -87,6 +87,14 @@ HA 侧可选精细化配置（写进挂载的 config.yaml，或通过环境变�
 
 Web「报告」页的「立即检测」和 CLI 的 `--once` / `--check` 都是**预览（dry run）**：只按当前状态演示判定结果并生成报告，**不推进连续离线计数、不置已通知标记、不写历史**。因此手动检测多少次都不会影响定时检测的告警节奏，也不会把本该推送的告警"吞掉"。只有调度器触发的周期检测才会推进状态机并推送 Bark。
 
+## 告警可靠性
+
+三处容易「该响却没响」的地方做了兜底：
+
+- **抖动冷却期**：设备恢复后 `RECOVERY_COOLDOWN_MINUTES`（默认 30 分钟）内再次离线不重复推送，避免 Wi-Fi 不稳导致"离线→恢复→离线"刷屏。冷却期内计数照常累计，若一直离线，冷却结束后仍会正常告警。
+- **推送失败重试**：Bark 5xx 或手机断网导致推送失败时，事件以"未送达"入库；下一轮检测开始前会补发（限最近 30 分钟、最多 20 条），成功后标记已送达，不会重复推。
+- **登录凭证自动续期**：每天 04:00 检查米家 token，剩余 7 天内尝试免扫码续期；续期失败或凭证已过期时推送明确提示"去后台扫码登录"，而不是含糊的"接口不可用"。同一问题每天只提醒一次。token 缺失或过期时也不会再去请求必然失败的云端接口。
+
 ## 安全说明
 
 - Web 后台：密码登录（Werkzeug 哈希）、登录失败限速（5 次/5 分钟/IP）、全站 CSRF Token 校验、会话 Cookie `HttpOnly + SameSite=Lax`。
@@ -111,6 +119,7 @@ Web「报告」页的「立即检测」和 CLI 的 `--once` / `--check` 都是**
 | `PROVIDER` | `mijia_cloud` / `home_assistant` | `mijia_cloud` |
 | `CHECK_CRON` | 检测周期（cron） | `*/5 * * * *` |
 | `OFFLINE_THRESHOLD` | 连续几次离线才告警 | `2` |
+| `RECOVERY_COOLDOWN_MINUTES` | 恢复后多少分钟内再次离线不重复告警（0 关闭） | `30` |
 | `CLOUD_FAILURE_RATIO` | 离线占比超过此值判为云端异常 | `0.8` |
 | `CLOUD_FAILURE_MIN_DEVICES` | 启用云端故障抑制的最少设备数 | `3` |
 | `HEARTBEAT_ENABLED` / `HEARTBEAT_HOURS` | 心跳开关与间隔（小时） | `true` / `24` |
@@ -175,6 +184,7 @@ tests/selftest.py         核心检测逻辑自检
 tests/test_web.py         档案匹配 / 跨源沿用 / Web 鉴权自检
 tests/test_fixes.py       历轮审计问题的回归用例
 tests/test_features.py    改密码 / Bark 测试推送 / 批量关联 / 接口 401
+tests/test_reliability.py 抖动冷却 / 推送重试 / token 续期与过期提示
 ```
 
 ## 扩展其它推送渠道

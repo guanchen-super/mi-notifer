@@ -33,6 +33,10 @@ detection:
   timezone: Asia/Shanghai
   # 连续 N 次检测到离线才判定为离线并推送
   offline_threshold: 2
+  # 设备恢复后多少分钟内再次离线不重复告警（0 表示关闭）。
+  # 用于压制 Wi-Fi 不稳导致的"离线→恢复→离线"刷屏；冷却期内计数照常累计，
+  # 若一直离线，冷却结束后仍会正常告警。
+  recovery_cooldown_minutes: 30
   # 离线设备占比超过该阈值时判定为云端故障，抑制逐台告警
   cloud_failure_ratio: 0.8
   # 设备总数至少达到该值才启用云端故障抑制，避免设备少时误判

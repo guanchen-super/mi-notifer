@@ -497,6 +497,7 @@ def create_app(ctx: AppContext) -> Flask:
                 pending.append((key, value))
 
             _num("offline_threshold", "连续离线次数阈值", int, 1, 100)
+            _num("recovery_cooldown_minutes", "恢复后冷却期", int, 0, 1440)
             _num("cloud_failure_ratio", "云端故障离线比例", float, 0.1, 1.0)
             _num("cloud_failure_min_devices", "云端故障抑制最少设备数", int, 1, 1000)
             _num("heartbeat_hours", "心跳间隔", float, 1, 720)

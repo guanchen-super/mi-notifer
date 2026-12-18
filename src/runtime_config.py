@@ -15,6 +15,7 @@ OVERRIDABLE: dict[str, tuple[str, type]] = {
     "bark_key": ("notify.bark.key", str),
     "bark_group": ("notify.bark.group", str),
     "offline_threshold": ("detection.offline_threshold", int),
+    "recovery_cooldown_minutes": ("detection.recovery_cooldown_minutes", int),
     "cloud_failure_ratio": ("detection.cloud_failure_ratio", float),
     "cloud_failure_min_devices": ("detection.cloud_failure_min_devices", int),
     "heartbeat_enabled": ("heartbeat.enabled", bool),

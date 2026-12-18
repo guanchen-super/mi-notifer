@@ -38,6 +38,10 @@ class Detector:
         hb = cfg.get("heartbeat", {})
         self.heartbeat_enabled = bool(hb.get("enabled", True))
         self.heartbeat_hours = float(hb.get("interval_hours", 24) or 0)
+        # 恢复后冷却：设备抖动（Wi-Fi 不稳）会"离线→恢复→离线"循环，
+        # 每次恢复都把计数清零，下一次达到阈值又推一遍。冷却期内不重复告警，
+        # 但计数照常累计——真离线在冷却结束后仍会正常推送。0 表示不启用。
+        self.cooldown_minutes = float(det.get("recovery_cooldown_minutes", 30) or 0)
         self.storage = storage
         self.resolver = ProfileResolver(storage)
         self._runtime = None
@@ -55,6 +59,9 @@ class Detector:
         self.heartbeat_hours = float(self._runtime.get("heartbeat.interval_hours", self.heartbeat_hours) or 0)
         self.aggregation = cfgmod.normalize_aggregation(
             self._runtime.get("provider.home_assistant.aggregation", self.aggregation)
+        )
+        self.cooldown_minutes = float(
+            self._runtime.get("detection.recovery_cooldown_minutes", self.cooldown_minutes) or 0
         )
 
     def _aggregation_mode(self) -> str:
@@ -206,6 +213,9 @@ class Detector:
         prev = prev_states.get(key)
         consecutive = int(prev["consecutive_offline"]) if prev else 0
         notified = bool(prev and prev["notified_offline"])
+        # 上次恢复时间：只有"报过离线→恢复→又离线"的循环才进入冷却判断，
+        # 从未恢复过的首次离线不受影响（recovered_at 为空）。
+        recovered_at = prev.get("recovered_at") if prev else None
 
         muted = any(bool(d.raw.get("muted", False)) for d in devs)
         # 单设备阈值优先于全局；同组内取最敏感的那个
@@ -223,7 +233,8 @@ class Detector:
 
         if offline_now:
             consecutive += 1
-            if consecutive >= threshold and not notified:
+            cooling = self._in_cooldown(recovered_at)
+            if consecutive >= threshold and not notified and not cooling:
                 if not muted:
                     partial = "" if len(offline) == len(devs) else (
                         f"，其中 {len(offline)}/{len(devs)} 个来源不可用"
@@ -244,6 +255,11 @@ class Detector:
                     )
                 # 静音设备也标记已通知，避免取消静音后补发历史积压
                 notified = True
+            elif cooling and consecutive >= threshold and not notified:
+                # 刚恢复又离线：视为抖动，计数继续累计但不推送。
+                # notified 保持 False，冷却结束后若仍离线会正常告警。
+                log.info("设备 %s 处于恢复后冷却期（%d 分钟），本次不重复告警",
+                         display, int(self.cooldown_minutes))
         elif all_online:
             if notified and not muted:
                 events.append(
@@ -256,6 +272,7 @@ class Detector:
                 )
             consecutive = 0
             notified = False
+            recovered_at = datetime.now().isoformat(timespec="seconds")
         # 含 UNKNOWN 的混合状态：不推进计数，也不重置
 
         if not dry_run:
@@ -263,7 +280,7 @@ class Detector:
                 "offline" if offline_now else ("online" if all_online else "unknown")
             )
             pending.append((STATE_PROVIDER, key, display, devs[0].model, state_text,
-                            consecutive, notified))
+                            consecutive, notified, recovered_at))
             if len(devs) > 1:
                 for d in devs:
                     skey = f"{key}|src:{d.did}"
@@ -274,8 +291,18 @@ class Detector:
                     elif d.state == DeviceState.ONLINE:
                         sc = 0
                     pending.append((STATE_PROVIDER, skey, self._display(d), d.model,
-                                    d.state.value, sc, False))
+                                    d.state.value, sc, False, None))
         return events
+
+    def _in_cooldown(self, recovered_at) -> bool:
+        """是否处于「刚恢复」的冷却期内"""
+        if self.cooldown_minutes <= 0 or not recovered_at:
+            return False
+        try:
+            last = datetime.fromisoformat(str(recovered_at))
+        except ValueError:
+            return False
+        return (datetime.now() - last).total_seconds() < self.cooldown_minutes * 60
 
     def maybe_heartbeat(self, now: Optional[datetime] = None) -> list[Event]:
         if not self.heartbeat_enabled or self.heartbeat_hours <= 0:

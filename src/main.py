@@ -49,9 +49,23 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
         log.error("cron 表达式无效：%s（%s），使用默认周期", cron, exc)
         trigger = CronTrigger.from_crontab("*/5 * * * *", timezone=tz)
 
+    def refresh_job() -> None:
+        try:
+            ctx.auto_refresh_token()
+        except Exception as exc:
+            log.exception("自动续期任务异常：%s", exc)
+
     scheduler = BackgroundScheduler(timezone=tz)
     scheduler.add_job(job, trigger=trigger, id="check", max_instances=1, coalesce=True)
+    # 每天凌晨检查一次米家 token 有效期：剩 7 天内尝试免扫码续期，
+    # 失败则推一条提醒（同一天只推一次）。米家 token 过期后检测会全线失败。
+    scheduler.add_job(
+        refresh_job,
+        trigger=CronTrigger.from_crontab("0 4 * * *", timezone=tz),
+        id="refresh_token", max_instances=1, coalesce=True,
+    )
     scheduler.start()
+    refresh_job()  # 启动时也检查一次，避免部署完要等一整天
     job()  # 启动即检测一次
     return scheduler
 

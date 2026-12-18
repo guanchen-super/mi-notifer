@@ -20,6 +20,7 @@ SOUND_MAP: dict[str, str] = {
     "cloud_recovered": "glass",
     "provider_error": "error",
     "provider_recovered": "glass",
+    "auth_expiring": "alarm",
     "heartbeat": "silent",
 }
 

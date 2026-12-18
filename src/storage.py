@@ -56,6 +56,7 @@ class Storage:
                     state TEXT,
                     consecutive_offline INTEGER DEFAULT 0,
                     notified_offline INTEGER DEFAULT 0,
+                    recovered_at TEXT,
                     updated_at TEXT,
                     PRIMARY KEY (provider, did)
                 );
@@ -113,6 +114,18 @@ class Storage:
                 );
                 """
             )
+            self._migrate(conn)
+
+    @staticmethod
+    def _migrate(conn) -> None:
+        """轻量迁移：老库缺列时补上，不要求用户删库重来。
+
+        device_state.recovered_at 记录上次恢复时间，用于"恢复后冷却期内
+        再次离线不重复告警"；老库没有这一列时补上，历史行留 NULL。
+        """
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(device_state)")}
+        if "recovered_at" not in cols:
+            conn.execute("ALTER TABLE device_state ADD COLUMN recovered_at TEXT")
 
     # ---------- 设备状态机 ----------
     def get_device_state(self, provider: str, did: str) -> Optional[dict]:
@@ -133,7 +146,8 @@ class Storage:
     def bulk_upsert_device_states(self, rows: list[tuple]) -> None:
         """批量写设备状态，单连接 executemany。
 
-        行格式：(provider, did, name, model, state, consecutive_offline, notified_offline)
+        行格式：(provider, did, name, model, state, consecutive_offline,
+                 notified_offline, recovered_at)
         """
         if not rows:
             return
@@ -142,17 +156,19 @@ class Storage:
             conn.executemany(
                 """
                 INSERT INTO device_state
-                    (provider, did, name, model, state, consecutive_offline, notified_offline, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (provider, did, name, model, state, consecutive_offline,
+                     notified_offline, recovered_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(provider, did) DO UPDATE SET
                     name=excluded.name, model=excluded.model, state=excluded.state,
                     consecutive_offline=excluded.consecutive_offline,
                     notified_offline=excluded.notified_offline,
+                    recovered_at=excluded.recovered_at,
                     updated_at=excluded.updated_at
                 """,
                 [
-                    (p, d, n, m, s, int(c), 1 if nf else 0, now)
-                    for (p, d, n, m, s, c, nf) in rows
+                    (p, d, n, m, s, int(c), 1 if nf else 0, ra, now)
+                    for (p, d, n, m, s, c, nf, ra) in rows
                 ],
             )
 
@@ -206,6 +222,24 @@ class Storage:
                 "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def pending_notifications(self, within_minutes: int = 30, limit: int = 20) -> list[dict]:
+        """最近一段时间内未成功送达的事件，供下一轮检测重发。
+
+        推送失败（Bark 5xx、手机断网）原来就永久丢失——事件只留在库里，
+        而库里没有页面看。限定时间窗与条数，避免把几天前的旧告警重发一遍。
+        """
+        cutoff = (datetime.now() - timedelta(minutes=within_minutes)).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE notified=0 AND ts >= ? ORDER BY id ASC LIMIT ?",
+                (cutoff, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_event_notified(self, event_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE events SET notified=1 WHERE id=?", (int(event_id),))
 
     # ---------- meta（心跳等） ----------
     def get_meta(self, key: str) -> Optional[str]:
