@@ -14,6 +14,7 @@ import argparse
 import logging
 import os
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -78,9 +79,18 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
         id="check_consumables", max_instances=1, coalesce=True,
     )
     scheduler.start()
-    refresh_job()  # 启动时也检查一次，避免部署完要等一整天
-    consumable_job()  # 同理；同一天同一批耗材只提醒一次，重启不会重复推
-    job()  # 启动即检测一次
+    # 启动时也先跑一遍，避免部署完要等一整天；但这三个任务都要打外部 API
+    # （米家云/HA），串行执行最坏能拖 40s 以上。原来它们在 app.run 之前同步跑，
+    # 这段时间 Web 端口根本没在监听，浏览器直接连接被拒。改到后台线程顺序执行，
+    # 端口立刻可用，检测结果随后由页面轮询/刷新看到。
+    def _bootstrap() -> None:
+        for name, fn in (("自动续期", refresh_job), ("耗材检查", consumable_job), ("首次检测", job)):
+            try:
+                fn()
+            except Exception as exc:  # 三个任务内部已各自捕获，这里兜底
+                log.exception("启动任务「%s」异常：%s", name, exc)
+
+    threading.Thread(target=_bootstrap, name="bootstrap", daemon=True).start()
     return scheduler
 
 

@@ -245,4 +245,126 @@ check("关键字筛选可用", client.get("/history?q=PP").status_code == 200)
 check("越界页码自动回到最后一页", client.get("/history?page=999").status_code == 200)
 check("非法参数不报错", client.get("/history?days=abc&page=-3").status_code == 200)
 
+print("--- 本轮修复回归 ---")
+
+# 1. 设备页「按设备名新建并关联」提交的是整张档案表单（display_name/raw_name）
+page = client.get("/").data.decode("utf-8", "ignore")
+csrf2 = re.search(r'name="csrf-token" content="([^"]+)"', page).group(1)
+new_p = client.post("/api/profile/new",
+                    data={"display_name": "书房灯", "raw_name": "书房灯", "key": "书房灯",
+                          "did": "d-new"},
+                    headers={"X-CSRF-Token": csrf2})
+check("profile/new 接受设备页表单字段", new_p.status_code == 200 and new_p.json["ok"])
+check("新建的档案已入库",
+      "书房灯" in {p.canonical_key for p in ctx.storage.all_profiles()})
+check("/api/state 死代码已移除", client.get("/api/state").status_code == 404)
+
+# 2. 父链成环：A.parent=B 且 B.parent=A，互相抑制会让整组静默漏报
+st_cyc = Storage(os.path.join(tmp, "cycle.db"), retention_days=0)
+det_cyc = Detector(json.loads(json.dumps(base_cfg)), st_cyc)
+e_cyc = det_cyc.evaluate(mk([dev("A", OFF, "设备A", parent="B"),
+                             dev("B", OFF, "设备B", parent="A")]))
+check("父链成环时不互相抑制",
+      len([x for x in e_cyc if x.kind == "device_offline"]) == 2)
+
+# 3. 趋势分桶以窗口起点为基准：近期密集数据不该被拉伸铺满整窗
+st5 = Storage(os.path.join(tmp, "trend2.db"), retention_days=0)
+for i in range(30):
+    st5.record_check(CheckResult(
+        provider="mijia_cloud", checked_at=datetime.now() - timedelta(minutes=4 * i),
+        devices=[dev(f"t{j}", ON if j < 8 else OFF) for j in range(10)]), degraded=False)
+s5 = st5.check_series("mijia_cloud", hours=24, points=48)
+check("近期密集数据不会被拉伸成整窗", 2 <= len(s5) <= 8)
+
+# 4. LIKE 通配符转义：搜 "%" 不能把全部事件都搜出来
+st6 = Storage(os.path.join(tmp, "like.db"), retention_days=0)
+st6.record_event(Event(kind="heartbeat", title="正常事件", message="无"), notified=True)
+st6.record_event(Event(kind="heartbeat", title="电量 100%", message="无"), notified=True)
+check("百分号不再当通配符", st6.query_events(keyword="%", days=7)[1] == 1)
+check("下划线不再当通配符", st6.query_events(keyword="_", days=7)[1] == 0)
+
+# 5. 配置批量读取：一轮刷新只重建一次配置，而不是每项一次
+det_r = Detector(json.loads(json.dumps(base_cfg)), st6)
+det_r.set_runtime(ctx.runtime)
+_calls = [0]
+_orig_snap = ctx.runtime.snapshot
+
+
+def _count_snap():
+    _calls[0] += 1
+    return _orig_snap()
+
+
+ctx.runtime.snapshot = _count_snap
+try:
+    det_r._refresh_from_runtime()
+finally:
+    ctx.runtime.snapshot = _orig_snap
+check("一轮配置刷新只读一次 settings 表", _calls[0] == 1)
+check("批量读取缺键不报错",
+      "不存在.的.键" not in ctx.runtime.read("provider.active", "不存在.的.键"))
+
+# 6. 未登录时设备页不该先打一次必然失败的云端请求
+_cloud_calls = []
+
+
+class _NoFetch:
+    def fetch(self):
+        _cloud_calls.append(1)
+        raise AssertionError("未登录时不该请求云端")
+
+
+ctx.build_provider = lambda: _NoFetch()
+_orig_token = ctx.login_service.token_info
+ctx.login_service.token_info = lambda: {"has_token": False, "error": ""}
+try:
+    ctx.invalidate_devices_cache()
+    lst_n, msg_n = ctx.devices_view()
+finally:
+    ctx.login_service.token_info = _orig_token
+check("未登录时不请求云端", lst_n == [] and not _cloud_calls)
+check("未登录时给出可操作提示", "扫码" in msg_n)
+
+# 7. 数据源：HA 地址格式校验 + 显式清空
+bad_url = client.post("/datasource", data={"provider": "home_assistant",
+                                           "ha_url": "192.168.1.10:8123",
+                                           "csrf_token": csrf2})
+check("HA 地址缺协议被拦下",
+      bad_url.status_code == 200
+      and "必须以 http:// 或 https:// 开头" in bad_url.data.decode("utf-8", "ignore"))
+check("非法地址未落库", ctx.runtime.get("provider.home_assistant.url") != "192.168.1.10:8123")
+client.post("/datasource", data={"provider": "mijia_cloud",
+                                 "ha_url": "http://10.0.0.2:8123",
+                                 "csrf_token": csrf2})
+check("合法地址已保存", ctx.runtime.get("provider.home_assistant.url") == "http://10.0.0.2:8123")
+client.post("/datasource", data={"provider": "mijia_cloud", "ha_clear": "on",
+                                 "csrf_token": csrf2})
+check("勾选清空后地址被删除", ctx.runtime.get("provider.home_assistant.url") == "")
+
+# 8. 模板层：报告页不再拼 innerHTML；扫码页会处理会话过期且刷新后继续轮询
+check("报告页不再给 DOM 赋值 innerHTML",
+      ".innerHTML" not in client.get("/report").data.decode("utf-8", "ignore"))
+qr_page = client.get("/login-mijia").data.decode("utf-8", "ignore")
+check("扫码页刷新后仍会轮询", "startPolling" in qr_page)
+check("扫码页处理会话过期", "401" in qr_page and "/login" in qr_page)
+
+# 9. 启动不阻塞：调度器立刻返回，首次检测放后台线程
+import time as _time
+
+from src.main import start_scheduler
+
+_t0 = _time.time()
+_sch = start_scheduler(mock.Mock(), {"detection": {"cron": "*/5 * * * *",
+                                                   "timezone": "Asia/Shanghai"}})
+_elapsed = _time.time() - _t0
+_sch.shutdown(wait=False)
+check("启动不阻塞外部请求", _elapsed < 2)
+
+# 10. 依赖上界：容器重建不会装到不兼容的主版本
+_req = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "requirements.txt"), encoding="utf-8").read()
+check("关键依赖有主版本上界",
+      "Flask>=3.0.0,<4" in _req and "requests>=2.32.0,<3" in _req
+      and "mijiaAPI>=5.0.0,<5.1" in _req)
+
 print("ALL_INSIGHT_PASSED (%d 项)" % passed)

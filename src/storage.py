@@ -14,6 +14,14 @@ from .models import CheckResult, Event
 log = logging.getLogger(__name__)
 
 
+def escape_like(text: str) -> str:
+    """转义 LIKE 通配符：搜 "%" 要能只匹配真的百分号，而不是匹配全部。
+
+    配合 SQL 里的 ESCAPE '\\' 使用，否则用户搜 `_` 会把所有事件都搜出来。
+    """
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class Storage:
     def __init__(self, db_path: str, retention_days: int = 0):
         self.db_path = Path(db_path).expanduser()
@@ -208,7 +216,11 @@ class Storage:
         """
         hours = max(1, int(hours))
         points = max(2, min(120, int(points)))
-        since = (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+        # 桶的时间基准必须是窗口起点，而不是"区间内第一条记录"：服务停过几天再
+        # 启动时，24 小时窗口里可能只有两三条稀疏记录，按首条记录铺开会把整段
+        # 拉伸成"这几天一直是这样"，趋势图直接骗人。
+        start = datetime.now() - timedelta(hours=hours)
+        since = start.isoformat(timespec="seconds")
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT checked_at, total, online, offline, degraded, error FROM checks "
@@ -217,16 +229,22 @@ class Storage:
             ).fetchall()
         if not rows:
             return []
-        start = datetime.fromisoformat(rows[0]["checked_at"])
-        end = datetime.fromisoformat(rows[-1]["checked_at"])
-        width = max((end - start).total_seconds(), 1.0) / points
+        try:
+            end = datetime.fromisoformat(rows[-1]["checked_at"])
+        except (ValueError, TypeError):
+            end = start
+        if end <= start:  # 只有一条记录时也要有一个有效宽度
+            end = start + timedelta(seconds=1)
+        width = (end - start).total_seconds() / points
         buckets: dict[int, dict] = {}
         for row in rows:
             try:
                 ts = datetime.fromisoformat(row["checked_at"])
             except (ValueError, TypeError):
                 continue
-            idx = min(int((ts - start).total_seconds() / width), points - 1)
+            # since 截断到秒，首条记录可能比 start 早不到 1 秒，夹到 [0, points-1]
+            # 免得负下标把这条并进最后一个桶
+            idx = max(0, min(int((ts - start).total_seconds() / width), points - 1))
             total = int(row["total"] or 0)
             online = int(row["online"] or 0)
             buckets[idx] = {
@@ -275,8 +293,8 @@ class Storage:
             where.append("kind = ?")
             args.append(kind)
         if keyword:
-            where.append("(title LIKE ? OR message LIKE ?)")
-            like = f"%{keyword}%"
+            where.append("(title LIKE ? ESCAPE '\\' OR message LIKE ? ESCAPE '\\')")
+            like = f"%{escape_like(keyword)}%"
             args.extend([like, like])
         if days > 0:
             since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")

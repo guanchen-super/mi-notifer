@@ -152,6 +152,13 @@ class LoginService:
                 self._seed_tmp()
                 # 让库把认证信息写到临时文件，完成后由 _write_token 原子替换
                 api = mijiaAPI(str(self._tmp_file))
+                # 扫码流程依赖库的私有方法；升级 mijiaAPI 后它们可能改名，
+                # 否则用户只会看到一句 AttributeError，猜不到是版本问题。
+                if not hasattr(api, "_get_qr_login_data"):
+                    raise RuntimeError(
+                        "当前 mijiaAPI 版本不支持扫码登录（缺少 _get_qr_login_data），"
+                        "请把 requirements.txt 里的 mijiaAPI 固定为 5.0.x"
+                    )
                 data = api._get_qr_login_data()
                 if data.get("refreshed"):
                     # 库的 refreshed 标志不等于"认证文件确实变好"：
@@ -185,6 +192,11 @@ class LoginService:
                 )
                 log.info("二维码已生成，等待扫码（链接：%s）", qr_image)
 
+                if not hasattr(api, "_complete_qr_login"):
+                    raise RuntimeError(
+                        "当前 mijiaAPI 版本不支持扫码登录（缺少 _complete_qr_login），"
+                        "请把 requirements.txt 里的 mijiaAPI 固定为 5.0.x"
+                    )
                 api._complete_qr_login(data)  # 库写 self._tmp_file
                 self._write_token(api)  # 原子替换到 auth_file
                 self._set(STATE_SUCCESS, "登录成功，认证信息已保存", qr_url=None, qr_image=None)

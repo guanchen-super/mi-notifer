@@ -386,10 +386,15 @@ def create_app(ctx: AppContext) -> Flask:
     @app.route("/api/profile/new", methods=["POST"])
     @login_required
     def api_profile_new():
-        """从设备名新建档案并立即关联"""
+        """从设备名新建档案并立即关联
+
+        设备页那个按钮提交的是整张档案表单（字段是 display_name / raw_name），
+        不是单独的 name —— 只读 name 会让这个按钮恒返回「设备名不能为空」。
+        """
         active = ctx.runtime.active_provider()
         did = request.form.get("did", "").strip()
-        name = request.form.get("name", "").strip()
+        name = (request.form.get("display_name") or request.form.get("raw_name")
+                or request.form.get("name") or "").strip()
         if not name:
             return jsonify({"ok": False, "message": "设备名不能为空"}), 400
         key = canonical_name(name)
@@ -452,12 +457,30 @@ def create_app(ctx: AppContext) -> Flask:
             target = request.form.get("provider", "").strip()
             if target not in ("mijia_cloud", "home_assistant"):
                 return render_template("datasource.html", user=session.get("user"),
-                                       active=active, error="未知数据源")
+                                       active=active, cfg=ctx.runtime.snapshot(),
+                                       error="未知数据源")
+            ha_url = request.form.get("ha_url", "").strip()
+            ha_token = request.form.get("ha_token", "").strip()
+            clear = request.form.get("ha_clear") == "on"
+            # 地址格式先校验再落库：填成 "192.168.1.10:8123" 也能存进去，
+            # 之后每次检测都失败在 requests 的 "Invalid URL"，用户很难看出原因。
+            if ha_url and not ha_url.lower().startswith(("http://", "https://")):
+                return render_template(
+                    "datasource.html", user=session.get("user"), active=active,
+                    cfg=ctx.runtime.snapshot(),
+                    error="HA 地址必须以 http:// 或 https:// 开头，例如 http://192.168.1.10:8123",
+                )
             ctx.runtime.set("provider", target)
-            if request.form.get("ha_url"):
-                ctx.runtime.set("ha_url", request.form["ha_url"].strip())
-            if request.form.get("ha_token"):
-                ctx.runtime.set("ha_token", request.form["ha_token"].strip())
+            # 输入框留空 = 保持原值（令牌不回显，没法"看起来是空的就删掉"），
+            # 想删掉已保存的地址/令牌必须显式勾选「清空」。
+            if ha_url:
+                ctx.runtime.set("ha_url", ha_url.rstrip("/"))
+            elif clear:
+                ctx.runtime.set("ha_url", "")
+            if ha_token:
+                ctx.runtime.set("ha_token", ha_token)
+            elif clear:
+                ctx.runtime.set("ha_token", "")
             ctx.refresh_login_service()
             ctx.invalidate_devices_cache()  # 切数据源后旧设备列表不能再展示
             active = target
@@ -676,14 +699,5 @@ def create_app(ctx: AppContext) -> Flask:
             })
         except RuntimeError as exc:
             return jsonify({"ok": False, "message": str(exc)}), 409
-
-    @app.route("/api/state")
-    @login_required
-    def api_state():
-        return jsonify({
-            "is_checking": ctx.is_checking,
-            "active_provider": ctx.runtime.active_provider(),
-            "token": ctx.login_service.token_info(),
-        })
 
     return app

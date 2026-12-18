@@ -360,6 +360,12 @@ class AppContext:
             if cached_at and (datetime.now() - cached_at).total_seconds() < self._DEVICES_REFRESH_MIN_SECONDS:
                 return cached, f"距离上次刷新不足 {self._DEVICES_REFRESH_MIN_SECONDS} 秒，已返回缓存结果"
         # 无缓存时（例如服务刚启动还没跑过检测）才主动拉一次
+        # 拉之前先做认证预检：未登录/认证过期时这次请求必然失败，还要带上
+        # 库内部的重试与 sleep，用户开一次设备页就白等几秒。
+        # 有旧缓存时照旧返回缓存（页面显示的是上一次的数据 + 这条错误提示）。
+        blocked = self._precheck_auth()
+        if blocked is not None:
+            return cached, blocked.error or "米家云认证不可用，请到后台「扫码登录」重新扫码"
         try:
             provider = self.build_provider()
             result = provider.fetch()

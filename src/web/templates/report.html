@@ -17,6 +17,13 @@
 
 {% block script %}
 <script>
+// 服务端消息一律按纯文本插入（与全站其他页面一致，不拼 innerHTML）
+function showMsg(ok,text){
+  const d=document.createElement('div');
+  d.className='msg '+(ok?'ok':'err');
+  d.textContent=text;
+  document.getElementById('run-msg').replaceChildren(d);
+}
 function runCheck(){
   const btn=document.getElementById('run-btn');
   btn.dataset.busyText=btn.textContent;
@@ -25,9 +32,9 @@ function runCheck(){
     btn.disabled=false; btn.textContent='立即检测';
     if(j.ok){
       document.getElementById('report-body').textContent=j.report;
-      document.getElementById('run-msg').innerHTML='<div class="msg ok">检测完成：'+j.total+' 台，离线 '+j.offline+' 台</div>';
+      showMsg(true,'检测完成：'+j.total+' 台，离线 '+j.offline+' 台');
     } else {
-      document.getElementById('run-msg').innerHTML='<div class="msg err">'+(j.message||'检测失败')+'</div>';
+      showMsg(false,j.message||'检测失败');
     }
   });
 }

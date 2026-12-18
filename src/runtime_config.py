@@ -80,6 +80,23 @@ class RuntimeConfig:
         except KeyError:
             return default
 
+    def read(self, *paths: str) -> dict[str, Any]:
+        """一次 snapshot 读多个配置项，返回 {path: value}（不存在的键不出现在结果里）
+
+        get() 每次都完整重建配置（全表读 settings + deepcopy 基础配置），
+        调用方连着读七八项时开销是叠加的；批量读只需要一次。
+        """
+        if not paths:
+            return {}
+        cfg = self.snapshot()
+        out: dict[str, Any] = {}
+        for path in paths:
+            try:
+                out[path] = _get(cfg, path)
+            except KeyError:
+                continue
+        return out
+
     def set(self, key: str, value: Any) -> None:
         if key not in OVERRIDABLE:
             raise KeyError(f"不可覆盖的设置项：{key}")

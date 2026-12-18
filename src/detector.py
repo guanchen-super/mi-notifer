@@ -55,19 +55,31 @@ class Detector:
     def _refresh_from_runtime(self) -> None:
         if self._runtime is None:
             return
-        self.threshold = max(1, int(self._runtime.get("detection.offline_threshold", self.threshold)))
-        self.ratio = float(self._runtime.get("detection.cloud_failure_ratio", self.ratio))
-        self.min_devices = int(self._runtime.get("detection.cloud_failure_min_devices", self.min_devices))
-        self.heartbeat_enabled = bool(self._runtime.get("heartbeat.enabled", self.heartbeat_enabled))
-        self.heartbeat_hours = float(self._runtime.get("heartbeat.interval_hours", self.heartbeat_hours) or 0)
+        # 一次 snapshot 读全部：get() 每次都要读整张 settings 表 + deepcopy 基础配置，
+        # 一轮 8 次就是 8 次全表读，这里合并成 1 次。
+        rt = self._runtime.read(
+            "detection.offline_threshold",
+            "detection.cloud_failure_ratio",
+            "detection.cloud_failure_min_devices",
+            "heartbeat.enabled",
+            "heartbeat.interval_hours",
+            "provider.home_assistant.aggregation",
+            "detection.recovery_cooldown_minutes",
+            "detection.suppress_gateway_children",
+        )
+        self.threshold = max(1, int(rt.get("detection.offline_threshold", self.threshold)))
+        self.ratio = float(rt.get("detection.cloud_failure_ratio", self.ratio))
+        self.min_devices = int(rt.get("detection.cloud_failure_min_devices", self.min_devices))
+        self.heartbeat_enabled = bool(rt.get("heartbeat.enabled", self.heartbeat_enabled))
+        self.heartbeat_hours = float(rt.get("heartbeat.interval_hours", self.heartbeat_hours) or 0)
         self.aggregation = cfgmod.normalize_aggregation(
-            self._runtime.get("provider.home_assistant.aggregation", self.aggregation)
+            rt.get("provider.home_assistant.aggregation", self.aggregation)
         )
         self.cooldown_minutes = float(
-            self._runtime.get("detection.recovery_cooldown_minutes", self.cooldown_minutes) or 0
+            rt.get("detection.recovery_cooldown_minutes", self.cooldown_minutes) or 0
         )
         self.suppress_children = bool(
-            self._runtime.get("detection.suppress_gateway_children", self.suppress_children)
+            rt.get("detection.suppress_gateway_children", self.suppress_children)
         )
 
     def _aggregation_mode(self) -> str:
@@ -88,6 +100,30 @@ class Detector:
         return str(dev.raw.get("display_name") or dev.name)
 
     @staticmethod
+    def _cyclic_dids(by_did: dict[str, Device]) -> set[str]:
+        """找出父链成环的设备 did。
+
+        parent_id 是外部数据（米家返回、HA 的 parent 关系、用户手填档案），
+        出现 A.parent=B、B.parent=A 时，两者都会认为「父设备离线」而互相抑制，
+        结果是整组一台都不告警——静默漏报比多推一条严重得多。成环的设备
+        一律不参与抑制，各报各的。
+        """
+        cyclic: set[str] = set()
+        for start in by_did:
+            path: list[str] = []
+            cur = start
+            while cur in by_did:
+                if cur in path:
+                    cyclic.update(path[path.index(cur):])  # 环上所有节点
+                    break
+                path.append(cur)
+                nxt = str(by_did[cur].parent_did or "")
+                if not nxt or nxt == cur:
+                    break  # 无父设备，或自环（自环在下面单独跳过）
+                cur = nxt
+        return cyclic
+
+    @staticmethod
     def _offline_parents(devices: list[Device]) -> dict[str, Device]:
         """找出「父设备（网关）本轮离线」的子设备：{子设备 did: 父设备}
 
@@ -97,10 +133,16 @@ class Detector:
         + 20 台 Wi-Fi 设备时 4/24=17%，远达不到 80% 阈值。
         """
         by_did = {d.did: d for d in devices}
+        cyclic = Detector._cyclic_dids(by_did)
+        if cyclic:
+            log.warning("检测到 %d 台设备的父链成环，已跳过网关抑制以免互相抵消：%s",
+                        len(cyclic), "、".join(sorted(cyclic)))
         out: dict[str, Device] = {}
         for dev in devices:
             parent_did = str(dev.parent_did or "")
             if not parent_did or parent_did == dev.did:
+                continue
+            if dev.did in cyclic:
                 continue
             parent = by_did.get(parent_did)
             # 父设备本身不在本次结果里（被档案忽略/已删除）时不做推断，

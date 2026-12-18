@@ -50,18 +50,32 @@ function showQr(src){
   img.className='qr'; img.alt='登录二维码'; img.src=src;  // src 作为属性赋值，不解析 HTML
   box.appendChild(img);
 }
-let polling=null;
+let polling=null, fails=0;
+function startPolling(){
+  fails=0;
+  if(!polling) polling=setInterval(checkStatus,1500);
+}
+function stopPolling(){
+  if(polling){ clearInterval(polling); polling=null; }
+}
 function startLogin(){
   post('/api/login/start',new FormData(),j=>{
     document.getElementById('login-msg').textContent=j.message||'';
     // 无论成功还是"已有会话/启动失败"，都同步二维码区域，
     // 否则服务端已清空时页面还留着上一次失效的码。
     showQr(j.qr_image || null);
-    if(!polling) polling=setInterval(checkStatus,1500);
+    startPolling();
   });
 }
 function checkStatus(){
-  fetch('/api/login/status').then(r=>r.json()).then(j=>{
+  fetch('/api/login/status',{credentials:'same-origin'}).then(r=>{
+    // 会话过期时这里返回 401 + {need_login:true}：不处理就会每 1.5s 打一次
+    // 401 永不停止，日志被刷屏，用户也只看到"登录已失效"而页面不动。
+    if(r.status===401){ stopPolling(); location.href='/login'; return null; }
+    return r.json();
+  }).then(j=>{
+    if(!j) return;
+    fails=0;
     document.getElementById('login-msg').textContent=j.message||'';
     const shown=document.querySelector('#qr-box img');
     if(j.qr_image){
@@ -70,8 +84,14 @@ function checkStatus(){
       showQr(null);  // 服务端已清空：撤掉失效二维码，不刷新则一直误导用户扫码
     }
     if(j.state==='success'||j.state==='failed'){
-      clearInterval(polling); polling=null;
+      stopPolling();
       if(j.state==='success') setTimeout(()=>location.reload(),1200);
+    }
+  }).catch(()=>{
+    // 偶发抖动继续轮询；连续失败（服务重启/网络断）就停下，别无限重试
+    if(++fails>=5){
+      stopPolling();
+      document.getElementById('login-msg').textContent='状态查询失败，请刷新页面重试';
     }
   });
 }
@@ -81,5 +101,8 @@ function refreshToken(){
   });
 }
 checkStatus();
+// 刷新页面时服务端可能已经有待扫的二维码（扫码扫到一半刷新很常见）：
+// 此时必须继续轮询，否则状态永远停在这一刻，扫完了页面也不动。
+{% if status.qr_image %}startPolling();{% endif %}
 </script>
 {% endblock %}

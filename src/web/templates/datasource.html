@@ -20,6 +20,9 @@
       <input name="ha_url" value="{{ cfg.provider.home_assistant.url }}" placeholder="http://192.168.1.10:8123">
       <label>HA 长期访问令牌（留空表示不修改）</label>
       <input name="ha_token" type="password" placeholder="留空保持原值">
+      <label style="margin-top:10px;font-weight:normal">
+        <input type="checkbox" name="ha_clear" style="width:auto"> 清空已保存的地址与令牌
+      </label>
     </div>
     <div style="margin-top:16px"><button type="submit" class="btn">切换并保存</button></div>
   </form>
