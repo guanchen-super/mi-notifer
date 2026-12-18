@@ -31,10 +31,12 @@ RUN groupadd -g 1000 minotifier \
 
 USER minotifier
 
-EXPOSE 8080
+EXPOSE 80 8080
 
-# Web 后台默认随主进程启动（--no-web 模式下健康检查会失败，属预期）
+# Web 后台默认随主进程启动（--no-web 模式下健康检查会失败，属预期）。
+# 端口由 WEB_PORT 决定（默认 80）；绑不上低端口时应用会回退 8080，
+# 所以探测脚本按 80 → 8080 依次尝试。
 HEALTHCHECK --interval=60s --timeout=5s --start-period=30s --retries=3 \
-  CMD python -c "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('WEB_PORT','8080')+'/login',timeout=4)" || exit 1
+  CMD ["python", "-m", "src.healthcheck"]
 
 CMD ["python", "-m", "src.main"]

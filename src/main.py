@@ -73,9 +73,9 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
 def _default_web_port() -> int:
     """WEB_PORT 环境变量坏值不应让进程直接崩溃"""
     try:
-        return int(os.environ.get("WEB_PORT", "") or 8080)
+        return int(os.environ.get("WEB_PORT", "") or 80)
     except ValueError:
-        return 8080
+        return 80
 
 
 def _warn_notify_config(ctx: AppContext) -> None:
@@ -102,7 +102,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--validate", action="store_true", help="仅校验配置")
     parser.add_argument("--no-web", action="store_true", help="不启动 Web 后台")
     parser.add_argument("--web-port", type=int, default=_default_web_port(),
-                        help="Web 后台端口（默认 8080，可用 WEB_PORT 环境变量覆盖）")
+                        help="Web 后台端口（默认 80，可用 WEB_PORT 环境变量覆盖）")
     parser.add_argument("--web-host", default="0.0.0.0", help="Web 监听地址（默认 0.0.0.0）")
     return parser.parse_args(argv)
 
@@ -164,7 +164,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         app = create_app(ctx)
         log.info("Web 后台已启动：http://%s:%d", args.web_host, args.web_port)
         try:
-            app.run(host=args.web_host, port=args.web_port, threaded=True, use_reloader=False)
+            try:
+                app.run(host=args.web_host, port=args.web_port,
+                        threaded=True, use_reloader=False)
+            except PermissionError:
+                # 容器以 UID 1000 运行，默认不能绑定 80 这类 <1024 端口。
+                # 需要 compose 里的 sysctls 放开非特权端口下限（见 docker-compose.yml）；
+                # 万一没生效，回退到 8080 让服务先可用，并明确告诉用户原因。
+                fallback = 8080 if args.web_port != 8080 else 8000
+                log.error(
+                    "无法绑定端口 %d：非 root 进程不能使用 <1024 端口。"
+                    "已回退到 %d。若要使用 80，请确认 compose 中 "
+                    "sysctls: net.ipv4.ip_unprivileged_port_start=0 已生效",
+                    args.web_port, fallback,
+                )
+                app.run(host=args.web_host, port=fallback,
+                        threaded=True, use_reloader=False)
         finally:
             scheduler.shutdown(wait=False)
     else:

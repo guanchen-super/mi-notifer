@@ -47,6 +47,6 @@ echo "大小：$(du -h "$OUT" | cut -f1)"
 echo
 echo "导入方式：Container Station -> 映像 -> 导入 -> 选择 $OUT"
 echo "导入后启动容器时请配置："
-echo "  端口：宿主 28080 -> 容器 8080"
+echo "  端口：容器内 80（qnet 静态 IP 模式直接访问 http://<静态IP>/）"
 echo "  卷：  宿主 /share/Container/minotifier -> 容器 /data"
-echo "  环境变量：TZ=Asia/Shanghai, WEB_PORT=8080, WEB_SETUP_TOKEN=<你的令牌>"
+echo "  环境变量：TZ=Asia/Shanghai, WEB_PORT=80, WEB_SETUP_TOKEN=<你的令牌>"

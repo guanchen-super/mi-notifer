@@ -5,7 +5,7 @@
 - `mijia_cloud`：社区米家云 API（mijiaAPI），扫码登录，覆盖 Wi-Fi 设备、网关子设备、第三方接入设备。开箱即用。
 - `home_assistant`：Home Assistant REST API。等你后续在 NAS 上部署 HA 并接入米家集成后，改一个环境变量即可切换。
 
-Web 后台提供：设备配置（忽略/别名/分组/单设备阈值/静音）、数据源切换、扫码登录（二维码+状态+token 有效期+一键刷新）、Bark 与检测参数配置、全局报告与历史趋势、手动触发检测。访问地址 `http://<NAS IP>:28080`（宿主端口在 `docker-compose.yml` 的 `ports` 左侧；8080 被 QTS 自身占用，不要用）。
+Web 后台提供：设备配置（忽略/别名/分组/单设备阈值/静音）、数据源切换、扫码登录（二维码+状态+token 有效期+一键刷新）、Bark 与检测参数配置、全局报告与历史趋势、手动触发检测。访问地址 `http://<NAS IP>/`（容器内监听 80；若改用 bridge 网络，映射写 `ports: "80:80"`）。
 
 ## 为什么这样设计
 
@@ -30,7 +30,7 @@ cp .env.example .env
 docker compose up -d
 
 # 3. 打开后台并设置登录密码
-#    浏览器访问 http://<NAS IP>:28080
+#    浏览器访问 http://<NAS IP>/ （默认 80 端口，不用带端口号）
 #    首次访问会要求设置用户名、密码（至少 8 位）和「初始化令牌」
 #    初始化令牌：在 .env 里设 WEB_SETUP_TOKEN=你自定义的一串字符，
 #    或执行 docker compose logs minotifier 查看启动日志中的 WEB_SETUP_TOKEN
@@ -107,7 +107,7 @@ Web「报告」页的「立即检测」和 CLI 的 `--once` / `--check` 都是**
 - 所有响应统一带 `Content-Security-Policy`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store`。页面使用内联脚本，因此 CSP 中的 `script-src` 含 `'unsafe-inline'`。
 - 反向代理部署时请设置 `WEB_TRUST_PROXY=1`：否则 `request.remote_addr` 全是代理 IP，一个人连错 5 次密码就会把所有人一起锁在门外。直接暴露端口时**不要**开启，开启后客户端可伪造 `X-Forwarded-For` 绕过限速。
 - 「立即检测」为纯预览：不写 DB 历史、不覆盖磁盘报告文件。
-- 容器以非 root 用户（UID 1000）运行。宿主机 `./data` 目录需可被其写入：`mkdir -p data && sudo chown -R 1000:1000 data`。
+- 容器以非 root 用户（UID 1000）运行。因此绑定 80 依赖 `docker-compose.yml` 里的 `sysctls: net.ipv4.ip_unprivileged_port_start=0`（只影响本容器网络命名空间）；万一该设置不生效，应用会自动回退 8080 并在日志里说明。宿主机 `./data` 目录需可被其写入：`mkdir -p data && sudo chown -R 1000:1000 data`。
 - 镜像内置 `HEALTHCHECK`（每 60s 探测 `/login`），`docker ps` 可直接看到健康状态。
 
 ## 配置项说明
@@ -128,7 +128,7 @@ Web「报告」页的「立即检测」和 CLI 的 `--once` / `--check` 都是**
 | `BARK_ENABLED` / `BARK_SERVER` / `BARK_KEY` / `BARK_GROUP` | Bark 推送 | - |
 | `DB_PATH` / `REPORT_DIR` / `RETENTION_DAYS` | 历史与报告存储；过期报告文件也会按此天数清理 | `/data/...` / `90` |
 | `WEB_SETUP_TOKEN` | 首次设置密码所需的初始化令牌；不设则自动生成并打印到启动日志 | - |
-| `WEB_PORT` | 容器内监听端口（宿主访问端口由 `docker-compose.yml` 的 `ports` 左侧决定，当前 `28080`） | `8080` |
+| `WEB_PORT` | 容器内监听端口。qnet 静态 IP 模式直接对外，默认 `80`；bridge 模式改 `ports` 映射左侧即可 | `80` |
 
 自建 Bark Server 时把 `BARK_SERVER` 改为自建地址（末尾不要斜杠）即可。
 

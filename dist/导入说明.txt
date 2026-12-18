@@ -10,7 +10,9 @@
       必须在 NAS 上构建，不能直接导入 x86 的 tar。
 
 启动后：
-  1. 浏览器访问 http://<NAS IP>:28080（qnet 静态 IP 模式则为 http://<静态IP>:8080）
+  1. 浏览器访问 http://<NAS IP>/ （默认 80 端口，不用带端口号）
+     qnet 静态 IP 模式直接访问 http://<静态IP>/
+     若日志提示无法绑定 80（sysctls 未生效），应用会回退 8080：http://<NAS IP>:8080/
   2. 首次访问要设置用户名/密码，并填写初始化令牌（deploy 脚本会打印，或 docker compose logs minotifier 查看）
   3. 到「扫码登录」页用米家 App 扫码，token 会持久化到 /share/Container/minotifier/auth/
   4. 到「通知设置」页填 Bark 设备 key，点「发送测试通知」确认能收到再走
