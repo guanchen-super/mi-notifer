@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}数据源 · miNotifier{% endblock %}
+{% block title %}数据源 · mi-notifier{% endblock %}
 {% block content %}
 <h1>数据源</h1>
 {% if error %}<div class="msg err">{{ error }}</div>{% endif %}
@@ -24,7 +24,11 @@
         <input type="checkbox" name="ha_clear" style="width:auto"> 清空已保存的地址与令牌
       </label>
     </div>
-    <div style="margin-top:16px"><button type="submit" class="btn">切换并保存</button></div>
+    <div style="margin-top:16px">
+      <button type="submit" class="btn">切换并保存</button>
+      <button type="button" class="btn ghost" id="test-ds">测试连接</button>
+    </div>
+    <div id="test-msg"></div>
   </form>
 </div>
 {% endblock %}
@@ -33,6 +37,27 @@
 <script>
 document.querySelector('select[name=provider]').addEventListener('change',e=>{
   document.getElementById('ha-fields').style.display = e.target.value==='home_assistant'?'block':'none';
+});
+document.getElementById('test-ds').addEventListener('click',function(){
+  const btn=this;
+  btn.dataset.busyText=btn.textContent;
+  btn.disabled=true; btn.textContent='测试中…';
+  const f=document.querySelector('form');
+  const d=new FormData();
+  ['provider','ha_url','ha_token','ha_clear'].forEach(function(n){
+    const el=f.querySelector('[name='+n+']');
+    if(!el) return;
+    if(el.type==='checkbox'){ if(el.checked) d.append(n,'on'); }
+    else if(el.value) d.append(n, el.value);
+  });
+  post('/api/datasource/test', d, function(j){
+    btn.disabled=false; btn.textContent=btn.dataset.busyText;
+    const box=document.getElementById('test-msg');
+    const el=document.createElement('div');
+    el.className='msg '+(j.ok?'ok':'err');
+    el.textContent=j.message||(j.ok?'连接成功':'连接失败');
+    box.replaceChildren(el);
+  });
 });
 </script>
 {% endblock %}

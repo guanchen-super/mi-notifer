@@ -86,6 +86,7 @@ class ProviderSpec:
 EVENT_LABELS = {
     "device_offline": "设备离线",
     "device_recovered": "设备恢复",
+    "offline_digest": "离线汇总",
     "cloud_degraded": "云端异常",
     "cloud_recovered": "云端恢复",
     "provider_error": "数据源故障",

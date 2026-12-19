@@ -87,7 +87,6 @@ p = HomeAssistantProvider(
         "token": "t",
         "include_domains": [],
         "include_entity_regex": "",
-        "aggregation": "all_unavailable",
     }
 )
 r = CheckResult(provider="home_assistant", checked_at=datetime.now())
@@ -106,9 +105,11 @@ p._fill(
         },
     ],
 )
+# /api/states 不返回 device_id，provider 只做"一个实体 -> 一台设备"，
+# 多实体的折叠由 detector 按设备档案完成（见 tests/test_new_features.py）
 check(
-    "全部实体不可用判离线",
-    len(r.devices) == 1 and r.devices[0].state == DeviceState.OFFLINE,
+    "每个实体产出一台设备",
+    len(r.devices) == 2 and all(d.state == DeviceState.OFFLINE for d in r.devices),
 )
 
 print("ALL_SELFTEST_PASSED")

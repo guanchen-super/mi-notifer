@@ -1,11 +1,11 @@
-# miNotifier
+# mi-notifier
 
 定时检测米家账号下所有设备的在线状态（与米家 App 显示一致），生成报告，并在设备离线时通过 Bark 推送。以 Docker 容器方式运行，支持**双数据源一键切换**和**带密码登录的 Web 管理后台**：
 
 - `mijia_cloud`：社区米家云 API（mijiaAPI），扫码登录，覆盖 Wi-Fi 设备、网关子设备、第三方接入设备。开箱即用。
 - `home_assistant`：Home Assistant REST API。等你后续在 NAS 上部署 HA 并接入米家集成后，改一个环境变量即可切换。
 
-Web 后台提供：设备配置（忽略/别名/分组/单设备阈值/静音）、数据源切换、扫码登录（二维码+状态+token 有效期+一键刷新）、Bark 与检测参数配置、全局报告与历史趋势、手动触发检测。访问地址 `http://<NAS IP>/`（容器内监听 80；若改用 bridge 网络，映射写 `ports: "80:80"`）。
+Web 后台提供：设备配置（忽略/别名/分组/单设备阈值/静音）、数据源切换、扫码登录（二维码+状态+token 有效期+一键刷新）、Bark 与检测参数配置、全局报告与历史趋势、手动触发检测。访问地址 `http://<NAS IP>:8080/`（端口以 `docker-compose.yml` 里 `ports` 的左侧为准，容器内始终监听 80）。
 
 ## 为什么这样设计
 
@@ -22,7 +22,8 @@ Web 后台提供：设备配置（忽略/别名/分组/单设备阈值/静音）
 ## 快速开始
 
 ```bash
-# 1. 准备配置
+# 1. 准备配置（docker-compose.yml 里的卷与 env_file 用的是 NAS 绝对路径，
+#    换机器部署时改成自己的目录）
 cp .env.example .env
 #    编辑 .env：填 BARK_KEY；HA 相关项等你的 HA 部署好后再填
 
@@ -30,21 +31,23 @@ cp .env.example .env
 docker compose up -d
 
 # 3. 打开后台并设置登录密码
-#    浏览器访问 http://<NAS IP>/ （默认 80 端口，不用带端口号）
+#    浏览器访问 http://<NAS IP>:8080/ （端口见 compose 的 ports 映射）
 #    首次访问会要求设置用户名、密码（至少 8 位）和「初始化令牌」
 #    初始化令牌：在 .env 里设 WEB_SETUP_TOKEN=你自定义的一串字符，
-#    或执行 docker compose logs minotifier 查看启动日志中的 WEB_SETUP_TOKEN
+#    或执行 docker compose logs mi-notifier 查看启动日志中的 WEB_SETUP_TOKEN
 #    （该令牌只用于防止局域网内他人抢先设置密码）
 
 # 4. 在后台「扫码登录」页生成二维码，用米家 App 扫描
-#    （token 会持久化到 ./data/auth/mijia.json，扫码后检测自动开始）
+#    （token 持久化在挂载卷的 auth/mijia.json，扫码后检测自动开始）
 
 # 5. 校验配置 / 试跑（可选）
-docker compose run --rm minotifier python -m src.main --check
+docker compose run --rm mi-notifier python -m src.main --check
 
 # 6. 查看日志
-docker compose logs -f minotifier
+docker compose logs -f mi-notifier
 ```
+
+
 
 ## 切换数据源到 Home Assistant
 
@@ -77,7 +80,11 @@ HA 侧可选精细化配置（写进挂载的 config.yaml，或通过环境变�
 
 ## 设备配置与跨数据源沿用
 
-在 Web 后台「设备配置」页可以为每台设备设置：**忽略**（不参与检测）、**别名**、**分组**、**单设备离线阈值**、**静音告警**。这些配置存在「设备档案」里，**按规范化后的设备名匹配，与数据源的 ID 无关**。因此切换数据源（米家云 ↔ HA）后，只要设备名一致，配置自动沿用，**不需要重新配置**。
+在 Web 后台「设备配置」页可以为每台设备设置：**忽略**（不参与检测）、**别名**、**分组**、**单设备离线阈值**、**静音告警**、**临时静音**（1 小时 / 4 小时 / 1 天，到期自动恢复）。这些配置存在「设备档案」里，**按规范化后的设备名匹配，与数据源的 ID 无关**。因此切换数据源（米家云 ↔ HA）后，只要设备名一致，配置自动沿用，**不需要重新配置**。
+
+页面分「设备列表 / 已有档案」两个页签：点「配置」在弹窗里修改，不用滚到页面底部；勾选多台设备可**批量**设置分组、阈值、忽略、静音与临时静音——只改你填写的项，留空或「不修改」的字段保持原值，提交前会显示"N 台设备 → M 个档案"（多台设备可能共用同一档案）。待关联设备没有档案，勾选框不可用，需先关联。
+
+临时静音用于换路由、断电测试这类"我知道它会离线，先别吵"的场景：到期后自动恢复告警，不用记得回来改配置；保存档案时该选项留空表示保持原值，不会误清。
 
 匹配优先级：手动关联 > 规范化名称 > 去属性后缀（如"客厅主灯 亮度"→"客厅主灯"）> 唯一包含匹配。名称完全一致却对不上（例如你在 HA 里改了名）的设备会标为「待关联」，在页面上手动选一次档案即可，之后永久生效。
 
@@ -89,13 +96,28 @@ HA 侧可选精细化配置（写进挂载的 config.yaml，或通过环境变�
 
 Web「报告」页的「立即检测」和 CLI 的 `--once` / `--check` 都是**预览（dry run）**：只按当前状态演示判定结果并生成报告，**不推进连续离线计数、不置已通知标记、不写历史**。因此手动检测多少次都不会影响定时检测的告警节奏，也不会把本该推送的告警"吞掉"。只有调度器触发的周期检测才会推进状态机并推送 Bark。
 
+Web 端另有 30 秒服务端节流：前端只禁用按钮，挡不住脚本或多标签页连点，而米家云有频控，连点可能触发限流甚至影响 token。
+
 ## 告警可靠性
 
-三处容易「该响却没响」的地方做了兜底：
+四处容易「该响却没响」的地方做了兜底：
 
 - **抖动冷却期**：设备恢复后 `RECOVERY_COOLDOWN_MINUTES`（默认 30 分钟）内再次离线不重复推送，避免 Wi-Fi 不稳导致"离线→恢复→离线"刷屏。冷却期内计数照常累计，若一直离线，冷却结束后仍会正常告警。
 - **推送失败重试**：Bark 5xx 或手机断网导致推送失败时，事件以"未送达"入库；下一轮检测开始前会补发（限最近 30 分钟、最多 20 条），成功后标记已送达，不会重复推。
 - **登录凭证自动续期**：每天 04:00 检查米家 token，剩余 7 天内尝试免扫码续期；续期失败或凭证已过期时推送明确提示"去后台扫码登录"，而不是含糊的"接口不可用"。同一问题每天只提醒一次。token 缺失或过期时也不会再去请求必然失败的云端接口。
+- **同轮离线汇总**：同一轮有 3 台及以上设备同时达到阈值时，合并成一条"N 台设备离线"摘要推送（逐台事件仍照常入库，历史粒度不丢）。Bark 连发会被限流，逐台推既刷屏又容易丢消息。
+
+离线通知正文会带"最后在线于 MM-DD HH:MM"，直接区分"刚断网"和"早就没上线"。
+
+## 服务自身是否还在干活
+
+容器健康检查探的是 `/healthz`，不只看端口：
+
+- 端口活着但**最近一次检测超过两个周期**（默认 10 分钟）没更新时返回 503，`docker ps` 直接显示 `unhealthy`——调度线程卡死不必等 24 小时一次的心跳推送才发现；
+- 概览页也会用同一份数据，超过阈值时顶部标红提示；
+- 心跳发送失败（Bark 未启用或推送失败）会写 WARNING 日志，不再只是"事件入库但没送达"。
+
+
 
 ## 减少误报：网关与子设备
 
@@ -109,9 +131,13 @@ Web「报告」页的「立即检测」和 CLI 的 `--once` / `--check` 都是**
 
 ## 后台能看到什么
 
-- **概览**：当前数据源与登录剩余天数、最近检测、**在线率趋势折线**（24 小时 / 3 天 / 7 天，内联 SVG，不依赖任何外部图表库）、最近事件、**耗材与电池余量**。
+- **概览**：当前数据源与登录剩余天数、最近检测、**在线率趋势折线**（24 小时 / 3 天 / 7 天，内联 SVG，不依赖任何外部图表库）、最近事件、**耗材与电池余量**；最近一次检测超过两个周期没更新时，页面顶部标红提示调度器可能已停止。
+- **数据源**：切换前可以点「测试连接」，用当前表单里的地址/令牌试连一次（不落库、不切换）；HA 填错令牌不必等下一轮检测才发现。
+- **报告**：结构化展示最近一次检测——设备总数 / 在线 / 离线 / 未知四张指标卡、离线设备表（含分组、型号、可悬停查看的 DID、归属网关与「网关离线」标记）、本次事件、最近 12 次检测；Markdown 原文收在页面底部折叠区，与落盘文件一致，可直接复制。
 - **事件历史**：按类型、关键字、时间范围（24 小时 / 7 / 30 / 90 天）筛选并分页，每条事件标注"已送达 / 未送达"。推送失败重试、抖动冷却这些机制都依赖这张表，出问题时在这里能直接看出来。
 - **耗材与电池**：每天 09:00 拉取一次米家耗材信息（滤芯、门锁电池、扫地机耗材…），剩余低于阈值或米家已标记"不足/耗尽"时推送一条聚合通知。同一批耗材同一天只提醒一次，重启不会重复推。该接口按家庭遍历且有频控，因此不能跟 5 分钟一轮的检测同频。
+
+
 
 ## 安全说明
 
@@ -126,42 +152,48 @@ Web「报告」页的「立即检测」和 CLI 的 `--once` / `--check` 都是**
 - 反向代理部署时请设置 `WEB_TRUST_PROXY=1`：否则 `request.remote_addr` 全是代理 IP，一个人连错 5 次密码就会把所有人一起锁在门外。直接暴露端口时**不要**开启，开启后客户端可伪造 `X-Forwarded-For` 绕过限速。
 - 「立即检测」为纯预览：不写 DB 历史、不覆盖磁盘报告文件。
 - 容器以非 root 用户（UID 1000）运行。因此绑定 80 依赖 `docker-compose.yml` 里的 `sysctls: net.ipv4.ip_unprivileged_port_start=0`（只影响本容器网络命名空间）；万一该设置不生效，应用会自动回退 8080 并在日志里说明。宿主机 `./data` 目录需可被其写入：`mkdir -p data && sudo chown -R 1000:1000 data`。
-- 镜像内置 `HEALTHCHECK`（每 60s 探测 `/login`），`docker ps` 可直接看到健康状态。
+- 镜像内置 `HEALTHCHECK`（每 60s 探测 `/healthz`）：除端口外还要求最近一次检测没有超过两个周期，`docker ps` 能直接看出"Web 活着但调度器已停"。该端点不要求登录（容器内环回访问），只返回时间戳与计数，不含任何配置。
+
+
 
 ## 配置项说明
 
 完整配置见 `config/config.example.yaml`。**生效优先级：Web 后台保存的设置 > 环境变量 > YAML**。页面改完后下一次检测周期自动生效，无需重启容器。关键项：
 
-| 环境变量 | 说明 | 默认 |
-| --- | --- | --- |
-| `PROVIDER` | `mijia_cloud` / `home_assistant` | `mijia_cloud` |
-| `CHECK_CRON` | 检测周期（cron） | `*/5 * * * *` |
-| `OFFLINE_THRESHOLD` | 连续几次离线才告警 | `2` |
-| `RECOVERY_COOLDOWN_MINUTES` | 恢复后多少分钟内再次离线不重复告警（0 关闭） | `30` |
-| `SUPPRESS_GATEWAY_CHILDREN` | 网关离线时合并其下子设备的告警 | `true` |
-| `CLOUD_FAILURE_RATIO` | 离线占比超过此值判为云端异常 | `0.8` |
-| `CLOUD_FAILURE_MIN_DEVICES` | 启用云端故障抑制的最少设备数 | `3` |
-| `HEARTBEAT_ENABLED` / `HEARTBEAT_HOURS` | 心跳开关与间隔（小时） | `true` / `24` |
-| `HA_AGGREGATION` | 同设备多实体的折叠方式（见上文） | `all_unavailable` |
-| `WEB_TRUST_PROXY` | 反代后设为 `1`，否则登录限速按代理 IP 计算 | 不设（关闭） |
-| `BARK_ENABLED` / `BARK_SERVER` / `BARK_KEY` / `BARK_GROUP` | Bark 推送 | - |
-| `CONSUMABLE_ENABLED` / `CONSUMABLE_THRESHOLD` | 耗材预警开关与剩余百分比阈值（仅米家云数据源） | `true` / `20` |
-| `DB_PATH` / `REPORT_DIR` / `RETENTION_DAYS` | 历史与报告存储；过期报告文件也会按此天数清理 | `/data/...` / `90` |
-| `WEB_SETUP_TOKEN` | 首次设置密码所需的初始化令牌；不设则自动生成并打印到启动日志 | - |
-| `WEB_PORT` | 容器内监听端口。qnet 静态 IP 模式直接对外，默认 `80`；bridge 模式改 `ports` 映射左侧即可 | `80` |
+
+| 环境变量                                                       | 说明                                                          | 默认                 |
+| ---------------------------------------------------------- | ----------------------------------------------------------- | ------------------ |
+| `PROVIDER`                                                 | `mijia_cloud` / `home_assistant`                            | `mijia_cloud`      |
+| `CHECK_CRON`                                               | 检测周期（cron）                                                  | `*/5 * * * *`      |
+| `OFFLINE_THRESHOLD`                                        | 连续几次离线才告警                                                   | `2`                |
+| `RECOVERY_COOLDOWN_MINUTES`                                | 恢复后多少分钟内再次离线不重复告警（0 关闭）                                     | `30`               |
+| `SUPPRESS_GATEWAY_CHILDREN`                                | 网关离线时合并其下子设备的告警                                             | `true`             |
+| `CLOUD_FAILURE_RATIO`                                      | 离线占比超过此值判为云端异常                                              | `0.8`              |
+| `CLOUD_FAILURE_MIN_DEVICES`                                | 启用云端故障抑制的最少设备数                                              | `3`                |
+| `HEARTBEAT_ENABLED` / `HEARTBEAT_HOURS`                    | 心跳开关与间隔（小时）                                                 | `true` / `24`      |
+| `HA_AGGREGATION`                                           | 同设备多实体的折叠方式（见上文）                                            | `all_unavailable`  |
+| `WEB_TRUST_PROXY`                                          | 反代后设为 `1`，否则登录限速按代理 IP 计算                                   | 不设（关闭）             |
+| `BARK_ENABLED` / `BARK_SERVER` / `BARK_KEY` / `BARK_GROUP` | Bark 推送                                                     | -                  |
+| `CONSUMABLE_ENABLED` / `CONSUMABLE_THRESHOLD`              | 耗材预警开关与剩余百分比阈值（仅米家云数据源）                                     | `true` / `20`      |
+| `DB_PATH` / `REPORT_DIR` / `RETENTION_DAYS`                | 历史与报告存储；过期报告文件也会按此天数清理                                      | `/data/...` / `90` |
+| `WEB_SETUP_TOKEN`                                          | 首次设置密码所需的初始化令牌；不设则自动生成并打印到启动日志                              | -                  |
+| `WEB_PORT`                                                 | 容器内监听端口。qnet 静态 IP 模式直接对外，默认 `80`；bridge 模式改 `ports` 映射左侧即可 | `80`               |
+
 
 自建 Bark Server 时把 `BARK_SERVER` 改为自建地址（末尾不要斜杠）即可。
 
 ### Bark 配置要点
 
-- key 只填**设备 key**（Bark App 首页那串，形如 `PpBMLSVFoGouRSTTGY9fFd`），不要带地址、斜杠或空格；
+- key 只填**设备 key**（Bark App 首页那串，形如 `SDGHREAfefh89753qofhndfklvb`），不要带地址、斜杠或空格；
 - 占位文案（如 `在这里填Bark的key`）在保存时就会被拒绝。之前这种值能直接存进配置，直到推送时收到 400 才发现；
 - 「通知设置」页的「发送测试通知」会把 Bark 的 HTTP 状态码和响应体原样显示出来，排障不用再去翻容器日志；
 - 勾选「启用」但从未填过 key 也会被拦下——否则页面显示"已保存"，实际一条通知都发不出去。
 
+
+
 ### 时间与时区
 
-容器内已安装 `tzdata` 并把 `/etc/localtime` 指向 `$TZ`（默认 `Asia/Shanghai`）。仅设置 `TZ` 环境变量是不够的：`python:3.12-slim` 基础镜像不含时区数据，`datetime.now()` 会退回 UTC，报告、事件、心跳时间全部早 8 小时。
+容器内已安装 `tzdata` 并把 `/etc/localtime` 指向 `$TZ`（默认 `Asia/Shanghai`）。仅设置 `TZ` 环境变量是不够的：`python:3.12-slim-bookworm` 基础镜像不含时区数据，`datetime.now()` 会退回 UTC，报告、事件、心跳时间全部早 8 小时。
 
 ## 运维命令（容器内）
 
@@ -174,6 +206,8 @@ python -m src.main --no-web          # 只跑检测调度器，不启动 Web
 python -m src.main --web-port 9090   # 自定义 Web 端口
 ```
 
+
+
 ## 目录结构
 
 ```
@@ -185,6 +219,7 @@ src/
   models.py               统一数据模型
   profiles.py             设备档案与跨数据源名称匹配
   login_service.py        扫码异步服务与 token 状态
+  healthcheck.py          容器健康检查：探 /healthz，含"多久没检测"判定
   providers/
     base.py               数据源接口
     mijia_cloud.py        B：社区米家云 API
@@ -206,7 +241,27 @@ tests/test_fixes.py       历轮审计问题的回归用例
 tests/test_features.py    改密码 / Bark 测试推送 / 批量关联 / 接口 401
 tests/test_reliability.py 抖动冷却 / 推送重试 / token 续期与过期提示
 tests/test_insight.py     网关合并告警 / 事件历史 / 在线率趋势 / 耗材预警
+tests/conftest.py         pytest 入口：让 src 可导入，排除脚本式自检
+tests/test_selfchecks.py  以子进程逐个执行上面六个自检脚本
+tests/test_new_features.py 本轮加固的行为回归（判定口径 / 节流 / 健康检查 / 静音等）
 ```
+
+
+
+## 开发与测试
+
+```bash
+python -m pytest -q     # 全部回归：新用例 + 历史自检脚本（子进程逐个执行）
+ruff check src          # 静态检查（语法 / 未定义名 / 未使用导入）
+```
+
+`tests/` 下六个 `selftest/test_*.py` 是历史遗留的"导入即执行"脚本（`print OK` + assert）。
+`tests/conftest.py` 把它们排除在 pytest 收集之外，改由 `tests/test_selfchecks.py` 以子进程
+逐个执行——输出完整、环境干净，不会互相污染模块级状态。本轮加固的行为回归在
+`tests/test_new_features.py`（网关抑制口径、HA 档案折叠、时间基准、档案清零、节流、
+`/healthz`、临时静音、最后在线时间、离线汇总）。
+
+CI 见 `.gitea/workflows/ci.yml`：Python 3.12 上跑 `ruff check src` 与 `python -m pytest -q`。
 
 ## 扩展其它推送渠道
 

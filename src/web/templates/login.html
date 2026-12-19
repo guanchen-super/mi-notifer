@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>登录 · miNotifier</title>
+<title>登录 · mi-notifier</title>
 <style>
  body{margin:0;font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:#f6f7f9;color:#1f2329;}
  .box{max-width:360px;margin:12vh auto;background:#fff;border:1px solid #e5e6eb;border-radius:10px;padding:28px;}
@@ -17,7 +17,7 @@
 </head>
 <body>
 <div class="box">
-  <h1>miNotifier</h1>
+  <h1>mi-notifier</h1>
   <div class="sub">{{ '首次使用，请设置登录密码' if need_setup else '设备在线监控后台' }}</div>
   {% if notice %}<div class="info">{{ notice }}</div>{% endif %}
   {% if error %}<div class="err">{{ error }}</div>{% endif %}

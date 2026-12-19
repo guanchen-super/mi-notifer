@@ -1,4 +1,4 @@
-"""miNotifier 主入口
+"""mi-notifier 主入口
 
 用法：
   python -m src.main                  # 定时检测 + Web 后台（Docker 默认）
@@ -16,6 +16,7 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime
 from typing import Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -24,7 +25,7 @@ from apscheduler.triggers.cron import CronTrigger
 from . import config as cfgmod
 from .app_context import AppContext
 
-log = logging.getLogger("minotifier")
+log = logging.getLogger("mi-notifier")
 
 
 def setup_logging(level: str) -> None:
@@ -49,6 +50,19 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
     except ValueError as exc:
         log.error("cron 表达式无效：%s（%s），使用默认周期", cron, exc)
         trigger = CronTrigger.from_crontab("*/5 * * * *", timezone=tz)
+
+    # 相邻两次触发的间隔交给 AppContext：/healthz 用它判断"多久没检测算调度器卡死"。
+    # 取不到（时区数据缺失等）就留空，health_view 会退回保守的 10 分钟阈值。
+    try:
+        from zoneinfo import ZoneInfo
+
+        tzinfo = ZoneInfo(str(tz))
+        first = trigger.get_next_fire_time(None, datetime.now(tzinfo))
+        second = trigger.get_next_fire_time(first, first) if first else None
+        if first and second:
+            ctx.expected_period_seconds = (second - first).total_seconds()
+    except Exception as exc:
+        log.warning("无法推算检测周期，健康检查将使用默认阈值：%s", exc)
 
     def refresh_job() -> None:
         try:

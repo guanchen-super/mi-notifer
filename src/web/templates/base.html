@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf-token" content="{{ csrf_token() }}">
-<title>{% block title %}miNotifier{% endblock %}</title>
+<title>{% block title %}mi-notifier{% endblock %}</title>
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --fg:#1f2329; --muted:#646a73; --line:#e5e6eb;
           --brand:#3370ff; --ok:#0a9e5c; --warn:#d4650a; --err:#d92b2b; }
@@ -61,10 +61,11 @@
   .filters label { margin:0 0 4px; }
   .filters input, .filters select { max-width:200px; }
 </style>
+{% block style %}{% endblock %}
 </head>
 <body>
 <div class="top">
-  <div class="brand">miNotifier</div>
+  <div class="brand">mi-notifier</div>
   <div class="nav">
     <a href="{{ url_for('index') }}" class="{{ 'active' if request.endpoint=='index' else '' }}">概览</a>
     <a href="{{ url_for('devices') }}" class="{{ 'active' if request.endpoint=='devices' else '' }}">设备配置</a>

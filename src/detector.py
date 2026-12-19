@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from . import config as cfgmod
@@ -22,6 +22,11 @@ META_LAST_HEARTBEAT = "last_heartbeat"
 
 
 class Detector:
+    # 设备连续多久没出现在检测结果里，才认为它真的消失了（被删除/改名）。
+    # 必须留一个窗口：切换数据源时另一侧的设备会暂时缺席，立刻清零会让
+    # 切回来的设备重新计数、重复推送一次告警。
+    STALE_RESET_HOURS = 24
+
     def __init__(self, cfg: dict, storage: Storage):
         det = cfg.get("detection", {})
         self.threshold = max(1, int(det.get("offline_threshold", 2)))
@@ -86,6 +91,17 @@ class Detector:
         """归一化为 all / any；无法识别的配置一律走保守的 all"""
         return "all" if cfgmod.normalize_aggregation(self.aggregation) == cfgmod.AGGREGATION_ALL else "any"
 
+    def _group_offline(self, devs: list[Device]) -> bool:
+        """一个档案（= 一台物理设备）本轮是否算离线
+
+        all：组内所有来源都离线才算；any：任一来源离线即算。
+        网关抑制、事件生成、状态落库都用这一个结论，避免三处口径不一致。
+        """
+        offline = [d for d in devs if d.state == DeviceState.OFFLINE]
+        if self._aggregation_mode() == "all":
+            return bool(devs) and len(offline) == len(devs)
+        return bool(offline)
+
     @staticmethod
     def _group_key(dev: Device) -> str:
         """告警分组键：有档案用档案 key（跨数据源延续），否则回退到来源 did。
@@ -124,13 +140,19 @@ class Detector:
         return cyclic
 
     @staticmethod
-    def _offline_parents(devices: list[Device]) -> dict[str, Device]:
+    def _offline_parents(devices: list[Device],
+                         group_offline: dict[str, bool]) -> dict[str, Device]:
         """找出「父设备（网关）本轮离线」的子设备：{子设备 did: 父设备}
 
         网关一掉线，其下子设备必然全部显示离线。原来每台子设备各自判定、
         各自推送，一个网关挂了就是 N 条通知连发（Bark 还可能因为连发被限流）。
         cloud_degraded 的"大面积离线"比例只能兜住整网掉线的情况：挂 1 个网关
         + 20 台 Wi-Fi 设备时 4/24=17%，远达不到 80% 阈值。
+
+        group_offline 是**档案级**的离线结论（由 evaluate 先算好）。不能直接看
+        单台来源的 state：HA 下一个设备常对应多个实体，all_unavailable 模式下
+        只有部分实体不可用时该设备并不算离线；此时若仍按单台来源抑制其子设备，
+        父设备不告警、子设备也不告警，整组静默漏报。
         """
         by_did = {d.did: d for d in devices}
         cyclic = Detector._cyclic_dids(by_did)
@@ -147,7 +169,9 @@ class Detector:
             parent = by_did.get(parent_did)
             # 父设备本身不在本次结果里（被档案忽略/已删除）时不做推断，
             # 宁可多推一条，也不要因为父设备不可见就漏报真实离线。
-            if parent is not None and parent.state == DeviceState.OFFLINE:
+            if parent is None:
+                continue
+            if group_offline.get(Detector._group_key(parent), False):
                 out[dev.did] = parent
         return out
 
@@ -251,12 +275,22 @@ class Detector:
                     )
                 )
 
-        # 3) 按告警分组聚合后判定
+        # 3) 先按档案分组并算出每组的离线结论，再做网关抑制。
         #    一次检测内所有来源合并成一组（同一档案 = 同一台设备），
         #    这样多来源不会互相覆盖计数，也不会一轮里既报离线又报恢复。
+        #    抑制必须在"档案级结论"之上做：HA 下一个设备对应多个实体，
+        #    all_unavailable 下部分实体不可用时它并不算离线。
+        by_group: dict[str, list[Device]] = {}
+        for dev in result.devices:
+            by_group.setdefault(self._group_key(dev), []).append(dev)
+        group_offline = {key: self._group_offline(devs) for key, devs in by_group.items()}
+
+        offline_parents = (
+            self._offline_parents(result.devices, group_offline)
+            if self.suppress_children else {}
+        )
         groups: dict[str, list[Device]] = {}
         suppressed: list[Device] = []
-        offline_parents = self._offline_parents(result.devices) if self.suppress_children else {}
         for dev in result.devices:
             if dev.did in offline_parents:
                 suppressed.append(dev)
@@ -269,16 +303,20 @@ class Detector:
         if suppressed:
             log.info("%d 台子设备因父设备离线被合并告警（父设备：%s）", len(suppressed),
                      "、".join(sorted({self._display(p) for p in offline_parents.values()})))
+        # 子设备数量按父设备所属**档案**统计：一个档案可能对应多个来源设备，
+        # 按 did 统计会把同一台网关的子设备拆到不同分组里。
         children_count: dict[str, int] = {}
         for parent in offline_parents.values():
-            children_count[parent.did] = children_count.get(parent.did, 0) + 1
+            pkey = self._group_key(parent)
+            children_count[pkey] = children_count.get(pkey, 0) + 1
 
         prev_states = self.storage.all_device_states(STATE_PROVIDER)
         pending: dict[str, tuple] = {}
         for key, devs in groups.items():
             events.extend(
                 self._evaluate_group(key, devs, result.provider, prev_states, pending,
-                                     dry_run, children_count.get(devs[0].did, 0))
+                                     dry_run, children_count.get(key, 0),
+                                     now=result.checked_at)
             )
         # 被抑制的子设备只刷新在线状态，不动计数与已通知标记：
         # 网关离线不是子设备自身的故障。网关恢复后若子设备仍离线，
@@ -294,6 +332,29 @@ class Detector:
                     int(prev.get("consecutive_offline") or 0),
                     bool(prev.get("notified_offline")),
                     prev.get("recovered_at"),
+                    prev.get("last_online_at"),
+                )
+            # 长期没出现的档案清零：设备被删除后状态行还在、notified_offline 也还是 1，
+            # 以后重新添加同名设备会命中同一个档案 key，于是要等它"恢复一次"才会告警。
+            # 超过窗口仍缺席就按新设备处理；窗口内不动，避免切数据源时另一侧
+            # 设备暂时缺席就被清零、切回来又重复推送一次。
+            stale_before = result.checked_at - timedelta(hours=self.STALE_RESET_HOURS)
+            for key, prev in prev_states.items():
+                if key in by_group or "|src:" in key:
+                    continue
+                seen = None
+                raw_seen = prev.get("updated_at")
+                if raw_seen:
+                    try:
+                        seen = datetime.fromisoformat(str(raw_seen))
+                    except ValueError:
+                        seen = None
+                if seen is not None and seen > stale_before:
+                    continue
+                pending[key] = (
+                    STATE_PROVIDER, key, prev.get("name") or key,
+                    prev.get("model") or "", "unknown", 0, False, None,
+                    prev.get("last_online_at"),
                 )
         if not dry_run and pending:
             self.storage.bulk_upsert_device_states(list(pending.values()))
@@ -302,7 +363,8 @@ class Detector:
 
     def _evaluate_group(self, key: str, devs: list[Device], provider: str,
                         prev_states: dict, pending: dict,
-                        dry_run: bool = False, child_offline: int = 0) -> list[Event]:
+                        dry_run: bool = False, child_offline: int = 0,
+                        now: Optional[datetime] = None) -> list[Event]:
         """对"一台设备"（一个档案下的全部来源）做一次判定
 
         状态行分两级：
@@ -312,14 +374,19 @@ class Detector:
 
         child_offline：本设备作为网关时，其下有多少台子设备因它离线被抑制，
         合并进同一条通知里说明，避免用户以为子设备漏报了。
+        now：本次检测的时间（result.checked_at）。冷却期与 recovered_at 都以它为
+        基准，不能用 datetime.now()——拉取耗时会让两者偏移，dry_run 预览与真实
+        检测的口径也会不一致。
         """
         events: list[Event] = []
+        now = now or datetime.now()
         prev = prev_states.get(key)
         consecutive = int(prev["consecutive_offline"]) if prev else 0
         notified = bool(prev and prev["notified_offline"])
         # 上次恢复时间：只有"报过离线→恢复→又离线"的循环才进入冷却判断，
         # 从未恢复过的首次离线不受影响（recovered_at 为空）。
         recovered_at = prev.get("recovered_at") if prev else None
+        last_online = prev.get("last_online_at") if prev else None
 
         muted = any(bool(d.raw.get("muted", False)) for d in devs)
         # 单设备阈值优先于全局；同组内取最敏感的那个
@@ -329,15 +396,16 @@ class Detector:
         display = self._display(devs[0])
 
         offline = [d for d in devs if d.state == DeviceState.OFFLINE]
-        if self._aggregation_mode() == "all":
-            offline_now = bool(devs) and len(offline) == len(devs)
-        else:
-            offline_now = bool(offline)
+        offline_now = self._group_offline(devs)
         all_online = all(d.state == DeviceState.ONLINE for d in devs)
+        # 只要还有任一来源在线就刷新"最后在线时间"：HA 下一个设备常对应多个实体，
+        # 部分实体不可用时设备并未真正离线，不该把时间停在旧值上。
+        if any(d.state == DeviceState.ONLINE for d in devs):
+            last_online = now.isoformat(timespec="seconds")
 
         if offline_now:
             consecutive += 1
-            cooling = self._in_cooldown(recovered_at)
+            cooling = self._in_cooldown(recovered_at, now)
             if consecutive >= threshold and not notified and not cooling:
                 if not muted:
                     partial = "" if len(offline) == len(devs) else (
@@ -349,13 +417,22 @@ class Detector:
                         f"，其下 {child_offline} 台子设备一并离线（已合并，不单独通知）"
                         if child_offline else ""
                     )
+                    # 最后在线时间能直接区分"刚断网"和"早就没上线"，
+                    # 排障时比"连续 N 次离线"有用得多。
+                    last_seen = ""
+                    if last_online:
+                        try:
+                            last_seen = "最后在线于 " + datetime.fromisoformat(
+                                str(last_online)).strftime("%m-%d %H:%M") + "。"
+                        except ValueError:
+                            last_seen = ""
                     events.append(
                         Event(
                             kind="device_offline",
                             title=f"设备离线：{display}",
                             message=(
                                 f"{display}（{devs[0].model or devs[0].name}）连续 {consecutive} 次检测"
-                                f"显示离线（阈值 {threshold} 次{partial}）{children}。"
+                                f"显示离线（阈值 {threshold} 次{partial}）{children}。{last_seen}"
                             ),
                             detail={
                                 "did": devs[0].did, "key": key, "provider": provider,
@@ -383,7 +460,7 @@ class Detector:
                 )
             consecutive = 0
             notified = False
-            recovered_at = datetime.now().isoformat(timespec="seconds")
+            recovered_at = now.isoformat(timespec="seconds")
         # 含 UNKNOWN 的混合状态：不推进计数，也不重置
 
         if not dry_run:
@@ -391,29 +468,31 @@ class Detector:
                 "offline" if offline_now else ("online" if all_online else "unknown")
             )
             pending[key] = (STATE_PROVIDER, key, display, devs[0].model, state_text,
-                            consecutive, notified, recovered_at)
+                            consecutive, notified, recovered_at, last_online)
             if len(devs) > 1:
                 for d in devs:
                     skey = f"{key}|src:{d.did}"
                     sprev = prev_states.get(skey)
                     sc = int(sprev["consecutive_offline"]) if sprev else 0
+                    slast = sprev.get("last_online_at") if sprev else None
                     if d.state == DeviceState.OFFLINE:
                         sc += 1
                     elif d.state == DeviceState.ONLINE:
                         sc = 0
+                        slast = now.isoformat(timespec="seconds")
                     pending[skey] = (STATE_PROVIDER, skey, self._display(d), d.model,
-                                     d.state.value, sc, False, None)
+                                     d.state.value, sc, False, None, slast)
         return events
 
-    def _in_cooldown(self, recovered_at) -> bool:
-        """是否处于「刚恢复」的冷却期内"""
+    def _in_cooldown(self, recovered_at, now: Optional[datetime] = None) -> bool:
+        """是否处于「刚恢复」的冷却期内（以本次检测时间为基准）"""
         if self.cooldown_minutes <= 0 or not recovered_at:
             return False
         try:
             last = datetime.fromisoformat(str(recovered_at))
         except ValueError:
             return False
-        return (datetime.now() - last).total_seconds() < self.cooldown_minutes * 60
+        return ((now or datetime.now()) - last).total_seconds() < self.cooldown_minutes * 60
 
     def maybe_heartbeat(self, now: Optional[datetime] = None) -> list[Event]:
         if not self.heartbeat_enabled or self.heartbeat_hours <= 0:
@@ -431,7 +510,7 @@ class Detector:
         return [
             Event(
                 kind="heartbeat",
-                title="miNotifier 心跳",
+                title="mi-notifier 心跳",
                 message=f"服务正常运行，最近检测时间 {now.strftime('%Y-%m-%d %H:%M:%S')}。",
             )
         ]

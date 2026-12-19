@@ -1,7 +1,13 @@
 {% extends "base.html" %}
-{% block title %}概览 · miNotifier{% endblock %}
+{% block title %}概览 · mi-notifier{% endblock %}
 {% block content %}
 <h1>概览</h1>
+{% if health and not health.ok %}
+<div class="msg err">
+  最近一次检测在 {{ health.age_seconds }} 秒前（阈值 {{ health.stale_after_seconds }} 秒），调度器可能已停止。
+  请查看容器日志：<code>docker compose logs --tail 50 mi-notifier</code>
+</div>
+{% endif %}
 <div class="grid">
   <div class="card">
     <div class="muted">当前数据源</div>

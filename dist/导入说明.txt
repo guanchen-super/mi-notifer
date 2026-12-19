@@ -1,10 +1,10 @@
 方式A（推荐，无需本地 Docker）：解压后上传到 NAS，SSH 进入目录，执行
       sh deploy-on-nas.sh
-      它会生成 .env（含随机 WEB_SETUP_TOKEN）、从国内加速器预拉基础镜像并构建、启动容器。
+      它会生成 .env（含随机 WEB_SETUP_TOKEN）、优先复用本地基础镜像（本地没有才从国内加速器预拉）并构建、启动容器。
 
 方式B（只想要镜像文件）：解压后上传到 NAS，SSH 进入目录，执行
       sh build-image-on-nas.sh
-      生成 minotifier.tar，再到 Container Station -> 映像 -> 导入 上传该 tar。
+      生成 mi-notifier.tar，再到 Container Station -> 映像 -> 导入 上传该 tar。
 
 注意：Intel/AMD 机型（如 TS-464C）用 x86_64 镜像；ARM 机型（如 TS-228A/TS-133）
       必须在 NAS 上构建，不能直接导入 x86 的 tar。
@@ -13,6 +13,6 @@
   1. 浏览器访问 http://<NAS IP>/ （默认 80 端口，不用带端口号）
      qnet 静态 IP 模式直接访问 http://<静态IP>/
      若日志提示无法绑定 80（sysctls 未生效），应用会回退 8080：http://<NAS IP>:8080/
-  2. 首次访问要设置用户名/密码，并填写初始化令牌（deploy 脚本会打印，或 docker compose logs minotifier 查看）
-  3. 到「扫码登录」页用米家 App 扫码，token 会持久化到 /share/Container/minotifier/auth/
+  2. 首次访问要设置用户名/密码，并填写初始化令牌（deploy 脚本会打印，或 docker compose logs mi-notifier 查看）
+  3. 到「扫码登录」页用米家 App 扫码，token 会持久化到 /share/Container/mi-notifier/auth/
   4. 到「通知设置」页填 Bark 设备 key，点「发送测试通知」确认能收到再走

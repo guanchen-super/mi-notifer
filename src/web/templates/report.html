@@ -1,41 +1,251 @@
 {% extends "base.html" %}
-{% block title %}报告 · miNotifier{% endblock %}
+{% block title %}检测报告 · mi-notifier{% endblock %}
+
+{% block style %}
+<style>
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:14px; margin-bottom:18px; }
+  .kpi { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px 18px; }
+  .kpi .label { color:var(--muted); font-size:13px; }
+  .kpi .value { font-size:28px; font-weight:600; line-height:1.35; margin-top:4px; }
+  .kpi .value.ok { color:var(--ok); }
+  .kpi .value.err { color:var(--err); }
+  .kpi .value.dim { color:var(--muted); }
+  .meta { display:flex; flex-wrap:wrap; gap:6px 24px; color:var(--muted); font-size:13px; }
+  .meta b { color:var(--fg); font-weight:600; }
+  .pill { display:inline-block; padding:2px 10px; border-radius:999px; font-size:12px; white-space:nowrap; }
+  .pill.ok { background:#e6f7ee; color:var(--ok); }
+  .pill.err { background:#fdecec; color:var(--err); }
+  .pill.warn { background:#fff4e5; color:var(--warn); }
+  .pill.info { background:#eef3ff; color:var(--brand); }
+  .did { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px;
+         display:inline-block; max-width:180px; overflow:hidden; text-overflow:ellipsis;
+         white-space:nowrap; vertical-align:bottom; color:var(--muted); }
+  .md { background:#fafbfc; border:1px solid var(--line); border-radius:8px; padding:14px 16px;
+        font-size:12.5px; line-height:1.7; max-height:420px; overflow:auto; margin-top:12px; }
+  details > summary { cursor:pointer; color:var(--muted); font-size:13px; user-select:none; }
+  details > summary:hover { color:var(--brand); }
+  .empty { text-align:center; padding:34px 0; color:var(--muted); }
+  .sub { color:var(--muted); font-size:13px; margin:-6px 0 14px; }
+  /* 窄窗口/手机上表格会撑破卡片，把横向滚动限制在卡片内部 */
+  .table-scroll { overflow-x:auto; }
+  .table-scroll table { min-width:560px; }
+</style>
+{% endblock %}
+
 {% block content %}
 <h1>检测报告</h1>
+<p class="sub">预览模式：手动检测不推送 Bark、不推进离线计数、不写历史，只按当前状态重新生成。</p>
+
 <div class="card">
-  <div class="row" style="margin-bottom:12px">
-    <button class="btn" onclick="runCheck()" id="run-btn">立即检测</button>
-    <span class="muted">手动检测不会推送 Bark，仅刷新报告</span>
+  <div class="row" style="justify-content:space-between">
+    <div class="row">
+      <button class="btn" onclick="runCheck()" id="run-btn">立即检测</button>
+      {% if result %}
+      <span class="muted">最近检测 {{ result.checked_at.strftime('%H:%M:%S') }}</span>
+      {% endif %}
+    </div>
+    {% if result %}
+      {% if not result.ok %}
+      <span class="pill err">检测失败</span>
+      {% elif result.raw.get('degraded') %}
+      <span class="pill warn">疑似云端异常，已抑制逐台告警</span>
+      {% else %}
+      <span class="pill ok">正常</span>
+      {% endif %}
+    {% endif %}
   </div>
   <div id="run-msg"></div>
 </div>
-<div class="card">
-  <h2>最新报告（全部设备的离线与异常汇总）</h2>
-  <pre id="report-body">{% if report %}{{ report }}{% else %}暂无报告，点击「立即检测」生成。{% endif %}</pre>
+
+{% if result %}
+{% set suppressed = result.raw.get('suppressed_children') or {} %}
+{% set unknown = result.devices|selectattr('state.value', 'equalto', 'unknown')|list %}
+{% set match = result.raw.get('match_report') or [] %}
+{% set ignored = match|selectattr('ignored')|list %}
+{% set unmatched = match|selectattr('match', 'equalto', 'unmatched')|list %}
+
+<div class="kpis">
+  <div class="kpi">
+    <div class="label">设备总数</div>
+    <div class="value">{{ result.total }}</div>
+  </div>
+  <div class="kpi">
+    <div class="label">在线</div>
+    <div class="value ok">{{ result.online_count }}</div>
+  </div>
+  <div class="kpi">
+    <div class="label">离线</div>
+    <div class="value {{ 'err' if result.offline_devices else '' }}">{{ result.offline_devices|length }}</div>
+  </div>
+  <div class="kpi">
+    <div class="label">状态未知</div>
+    <div class="value dim">{{ result.total - result.online_count - (result.offline_devices|length) }}</div>
+  </div>
 </div>
+
+<div class="card">
+  <div class="meta">
+    <span>检测时间 <b>{{ result.checked_at.strftime('%Y-%m-%d %H:%M:%S') }}</b></span>
+    <span>数据源 <b>{{ result.provider }}</b></span>
+    <span>离线比例 <b>{{ '%.0f'|format(result.offline_ratio * 100) }}%</b></span>
+  </div>
+  {% if not result.ok %}
+  <div class="msg err" style="margin-top:14px;margin-bottom:0">{{ result.error }}</div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between;margin-bottom:10px">
+    <h2 style="margin:0">离线设备</h2>
+    <span class="muted">{{ result.offline_devices|length }} 台</span>
+  </div>
+  {% if result.offline_devices %}
+  <div class="table-scroll">
+  <table>
+    <tr><th>设备</th><th>分组</th><th>型号</th><th>DID</th><th>归属</th></tr>
+    {% for d in result.offline_devices %}
+    {% set name = d.raw.get('display_name') or d.name %}
+    <tr>
+      <td>
+        {{ name }}
+        {% if name in suppressed %}<span class="tag t-offline">网关离线</span>{% endif %}
+      </td>
+      <td>{{ d.raw.get('group') or '-' }}</td>
+      <td>{{ d.model or '-' }}</td>
+      <td><code class="did" title="{{ d.did }}">{{ d.did }}</code></td>
+      <td class="muted">{{ suppressed.get(name) or d.parent_did or '-' }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+  {% if suppressed %}
+  <div class="muted" style="margin-top:10px">
+    其中 {{ suppressed|length }} 台子设备因其网关离线一并显示离线，已合并到网关的告警里，不单独通知。
+  </div>
+  {% endif %}
+  {% else %}
+  <div class="empty">当前没有离线设备</div>
+  {% endif %}
+</div>
+
+{% if unknown %}
+<div class="card">
+  <h2>状态未知（接口未返回在线字段，不计入离线）</h2>
+  <div class="muted" style="line-height:1.9">
+    {% for d in unknown %}<span class="tag t-unknown">{{ d.raw.get('display_name') or d.name }}</span> {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>本次事件</h2>
+  {% if events %}
+  <div class="table-scroll">
+  <table>
+    <tr><th style="width:110px">类型</th><th>内容</th></tr>
+    {% for e in events %}
+    <tr>
+      <td>
+        <span class="pill {{ 'err' if e.kind == 'device_offline' else ('warn' if 'degraded' in e.kind or e.kind == 'provider_error' else ('ok' if 'recovered' in e.kind else 'info')) }}">{{ event_label(e.kind) }}</span>
+      </td>
+      <td style="word-break:break-word">{{ e.message }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+  {% else %}
+  <div class="empty">本次检测没有异常</div>
+  {% endif %}
+</div>
+
+{% if ignored or unmatched %}
+<div class="card">
+  <h2>档案匹配</h2>
+  <div style="line-height:2">
+    {% if unmatched %}
+    <div><span class="pill warn">待关联 {{ unmatched|length }} 台</span>
+      <span class="muted">{{ unmatched|map(attribute='name')|join('、') }}</span></div>
+    {% endif %}
+    {% if ignored %}
+    <div><span class="pill info">已忽略 {{ ignored|length }} 台</span>
+      <span class="muted">{{ ignored|map(attribute='name')|join('、') }}</span></div>
+    {% endif %}
+  </div>
+  {% if unmatched %}
+  <div class="muted" style="margin-top:8px">
+    名称对不上的设备可在 <a href="{{ url_for('devices') }}">设备配置</a> 里手动关联，之后永久生效。
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if checks %}
+<div class="card">
+  <div class="row" style="justify-content:space-between;margin-bottom:10px">
+    <h2 style="margin:0">最近检测</h2>
+    <a class="btn sm ghost" href="{{ url_for('index') }}">在线率趋势</a>
+  </div>
+  <div class="table-scroll">
+  <table>
+    <tr><th>时间</th><th>总数</th><th>在线</th><th>离线</th><th>状态</th></tr>
+    {% for c in checks %}
+    <tr>
+      <td>{{ c.checked_at.replace('T', ' ')[:19] }}</td>
+      <td>{{ c.total }}</td>
+      <td>{{ c.online }}</td>
+      <td>{{ c.offline }}</td>
+      <td>
+        {% if c.error %}<span class="pill err">检测失败</span>
+        {% elif c.degraded %}<span class="pill warn">云端异常</span>
+        {% else %}<span class="pill ok">正常</span>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+</div>
+{% endif %}
+
+<div class="card">
+  <details>
+    <summary>Markdown 原文（与落盘文件一致，可直接复制）</summary>
+    <pre class="md">{{ report or '暂无' }}</pre>
+  </details>
+</div>
+
+{% else %}
+<div class="card">
+  <div class="empty">
+    还没有检测结果。点「立即检测」生成一份预览报告；服务启动后也会自动检测一次。
+  </div>
+</div>
+{% endif %}
 {% endblock %}
 
 {% block script %}
 <script>
 // 服务端消息一律按纯文本插入（与全站其他页面一致，不拼 innerHTML）
-function showMsg(ok,text){
-  const d=document.createElement('div');
-  d.className='msg '+(ok?'ok':'err');
-  d.textContent=text;
+function showMsg(ok, text) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + (ok ? 'ok' : 'err');
+  d.textContent = text;
   document.getElementById('run-msg').replaceChildren(d);
 }
-function runCheck(){
-  const btn=document.getElementById('run-btn');
-  btn.dataset.busyText=btn.textContent;
-  btn.disabled=true; btn.textContent='检测中…';
-  post('/api/check/run',new FormData(),j=>{
-    btn.disabled=false; btn.textContent='立即检测';
-    if(j.ok){
-      document.getElementById('report-body').textContent=j.report;
-      showMsg(true,'检测完成：'+j.total+' 台，离线 '+j.offline+' 台');
-    } else {
-      showMsg(false,j.message||'检测失败');
+function runCheck() {
+  const btn = document.getElementById('run-btn');
+  btn.dataset.busyText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '检测中…';
+  post('/api/check/run', new FormData(), j => {
+    if (j.ok) {
+      // 报告已改为结构化渲染，由服务端按最新结果重新出页面
+      showMsg(true, '检测完成：' + j.total + ' 台，离线 ' + j.offline + ' 台，正在刷新…');
+      location.reload();
+      return;
     }
+    btn.disabled = false;
+    btn.textContent = btn.dataset.busyText;
+    showMsg(false, j.message || '检测失败');
   });
 }
 </script>

@@ -13,6 +13,11 @@ from .models import CheckResult, Event
 
 log = logging.getLogger(__name__)
 
+# 批量配置允许写入的列。只认白名单，避免把任意字段名拼进 SQL。
+PROFILE_WRITABLE = frozenset({
+    "display_name", "group_name", "ignored", "offline_threshold", "muted", "muted_until",
+})
+
 
 def escape_like(text: str) -> str:
     """转义 LIKE 通配符：搜 "%" 要能只匹配真的百分号，而不是匹配全部。
@@ -65,6 +70,7 @@ class Storage:
                     consecutive_offline INTEGER DEFAULT 0,
                     notified_offline INTEGER DEFAULT 0,
                     recovered_at TEXT,
+                    last_online_at TEXT,
                     updated_at TEXT,
                     PRIMARY KEY (provider, did)
                 );
@@ -99,6 +105,7 @@ class Storage:
                     ignored INTEGER DEFAULT 0,
                     offline_threshold INTEGER,
                     muted INTEGER DEFAULT 0,
+                    muted_until TEXT,
                     raw_name TEXT DEFAULT '',
                     created_at TEXT,
                     updated_at TEXT
@@ -129,11 +136,18 @@ class Storage:
         """轻量迁移：老库缺列时补上，不要求用户删库重来。
 
         device_state.recovered_at 记录上次恢复时间，用于"恢复后冷却期内
-        再次离线不重复告警"；老库没有这一列时补上，历史行留 NULL。
+        再次离线不重复告警"；last_online_at 用于在离线通知里说明"最后在线于"；
+        device_profiles.muted_until 支持临时静音（维护窗口）。
+        老库缺列时补上，历史行留 NULL。
         """
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(device_state)")}
         if "recovered_at" not in cols:
             conn.execute("ALTER TABLE device_state ADD COLUMN recovered_at TEXT")
+        if "last_online_at" not in cols:
+            conn.execute("ALTER TABLE device_state ADD COLUMN last_online_at TEXT")
+        pcols = {row["name"] for row in conn.execute("PRAGMA table_info(device_profiles)")}
+        if "muted_until" not in pcols:
+            conn.execute("ALTER TABLE device_profiles ADD COLUMN muted_until TEXT")
 
     # ---------- 设备状态机 ----------
     def get_device_state(self, provider: str, did: str) -> Optional[dict]:
@@ -155,29 +169,33 @@ class Storage:
         """批量写设备状态，单连接 executemany。
 
         行格式：(provider, did, name, model, state, consecutive_offline,
-                 notified_offline, recovered_at)
+                 notified_offline, recovered_at, last_online_at)
+        末项可省略（老调用方/测试），省略时视为 NULL。
         """
         if not rows:
             return
         now = datetime.now().isoformat(timespec="seconds")
+        values = []
+        for row in rows:
+            p, d, n, m, s, c, nf, ra = row[:8]
+            lo = row[8] if len(row) > 8 else None
+            values.append((p, d, n, m, s, int(c), 1 if nf else 0, ra, lo, now))
         with self._connect() as conn:
             conn.executemany(
                 """
                 INSERT INTO device_state
                     (provider, did, name, model, state, consecutive_offline,
-                     notified_offline, recovered_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     notified_offline, recovered_at, last_online_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(provider, did) DO UPDATE SET
                     name=excluded.name, model=excluded.model, state=excluded.state,
                     consecutive_offline=excluded.consecutive_offline,
                     notified_offline=excluded.notified_offline,
                     recovered_at=excluded.recovered_at,
+                    last_online_at=excluded.last_online_at,
                     updated_at=excluded.updated_at
                 """,
-                [
-                    (p, d, n, m, s, int(c), 1 if nf else 0, ra, now)
-                    for (p, d, n, m, s, c, nf, ra) in rows
-                ],
+                values,
             )
 
     # ---------- 检测历史 ----------
@@ -380,24 +398,49 @@ class Storage:
             return [DeviceProfile.from_row(r) for r in rows]
 
     def save_profile(self, key: str, display_name: str, group: str, ignored: bool,
-                     offline_threshold: Optional[int], muted: bool, raw_name: str = "") -> None:
+                     offline_threshold: Optional[int], muted: bool, raw_name: str = "",
+                     muted_until: Optional[str] = None) -> None:
         now = datetime.now().isoformat(timespec="seconds")
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO device_profiles
                     (canonical_key, display_name, group_name, ignored, offline_threshold,
-                     muted, raw_name, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     muted, muted_until, raw_name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(canonical_key) DO UPDATE SET
                     display_name=excluded.display_name, group_name=excluded.group_name,
                     ignored=excluded.ignored, offline_threshold=excluded.offline_threshold,
-                    muted=excluded.muted, raw_name=excluded.raw_name,
+                    muted=excluded.muted, muted_until=excluded.muted_until,
+                    raw_name=excluded.raw_name,
                     updated_at=excluded.updated_at
                 """,
                 (key, display_name, group, 1 if ignored else 0, offline_threshold,
-                 1 if muted else 0, raw_name, now, now),
+                 1 if muted else 0, muted_until, raw_name, now, now),
             )
+
+    def update_profiles(self, keys: list[str], changes: dict) -> int:
+        """按档案主键批量更新指定列，返回受影响行数。
+
+        只写 changes 里出现的列：批量配置必须做到"没填的项保持原值"，
+        逐条调用 save_profile 会把未填字段一起覆盖回默认值。
+        列名走白名单，值全部参数绑定，keys 去重由调用方负责。
+        """
+        cols = [c for c in changes if c in PROFILE_WRITABLE]
+        keys = list(dict.fromkeys(k for k in keys if k))
+        if not keys or not cols:
+            return 0
+        now = datetime.now().isoformat(timespec="seconds")
+        assignments = ", ".join(f"{c}=?" for c in cols) + ", updated_at=?"
+        params = [changes[c] for c in cols] + [now, *keys]
+        placeholders = ",".join("?" for _ in keys)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE device_profiles SET {assignments} "
+                f"WHERE canonical_key IN ({placeholders})",
+                params,
+            )
+            return int(cur.rowcount or 0)
 
     def delete_profile(self, key: str) -> None:
         with self._connect() as conn:

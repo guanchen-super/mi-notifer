@@ -10,6 +10,7 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional
 
 from .models import Device
@@ -57,6 +58,20 @@ def strip_noise(name: str) -> str:
     return key
 
 
+def muted_until_active(value: Optional[str], now: Optional[datetime] = None) -> bool:
+    """临时静音是否仍在生效。
+
+    解析失败按"未静音"处理：宁可多推一条，也不要因为脏数据把告警静默掉。
+    """
+    if not value:
+        return False
+    try:
+        until = datetime.fromisoformat(str(value))
+    except ValueError:
+        return False
+    return (now or datetime.now()) < until
+
+
 @dataclass
 class DeviceProfile:
     canonical_key: str
@@ -66,6 +81,9 @@ class DeviceProfile:
     offline_threshold: Optional[int] = None
     muted: bool = False
     raw_name: str = ""
+    # 临时静音截止时间（ISO 字符串）。与 muted 的区别：muted 是永久开关，
+    # muted_until 用于"换路由/断电测试，先别吵我两小时"这类维护窗口。
+    muted_until: Optional[str] = None
 
     @classmethod
     def from_row(cls, row) -> "DeviceProfile":
@@ -77,6 +95,7 @@ class DeviceProfile:
             offline_threshold=row["offline_threshold"],
             muted=bool(row["muted"]),
             raw_name=row["raw_name"] or "",
+            muted_until=row["muted_until"] if "muted_until" in row.keys() else None,
         )
 
 
@@ -170,7 +189,10 @@ class ProfileResolver:
             dev.raw["profile_key"] = profile.canonical_key
             dev.raw["display_name"] = profile.display_name
             dev.raw["group"] = profile.group
-            dev.raw["muted"] = profile.muted
+            # 永久静音与临时静音合并成一个"当前是否静音"的结论：
+            # detector 只认 raw["muted"]，不必知道两种静音的区别。
+            dev.raw["muted"] = profile.muted or muted_until_active(profile.muted_until)
+            dev.raw["muted_until"] = profile.muted_until
             dev.raw["offline_threshold"] = profile.offline_threshold
             dev.raw["match"] = how
             kept.append(dev)

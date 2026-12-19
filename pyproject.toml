@@ -1,0 +1,15 @@
+# 仅放工具配置：运行依赖见 requirements.txt，镜像构建见 Dockerfile。
+# 不引入打包（本服务以 python -m src.main 直接运行）。
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+
+[tool.ruff.lint]
+# 只开默认的语法/未定义名/未使用导入这一类，不做风格强制：
+# 现有代码注释密度高、行宽不统一，全量格式化只会制造无关 diff。
+select = ["E4", "E7", "E9", "F"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

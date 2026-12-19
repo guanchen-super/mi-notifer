@@ -7,6 +7,7 @@ import os
 import secrets
 import time
 from collections import defaultdict
+from datetime import datetime, timedelta
 from functools import wraps
 
 from flask import (
@@ -21,10 +22,11 @@ from flask import (
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from ..app_context import AppContext
+from ..app_context import AppContext, CheckBusy, CheckThrottled
 from ..models import Event, event_label
 from ..notifiers.bark import BarkNotifier, validate_bark_key, validate_bark_server
 from ..profiles import canonical_name, strip_noise
+from ..providers import build_provider
 
 SECRET_KEY_SETTING = "web_secret_key"
 SETUP_TOKEN_SETTING = "web_setup_token"
@@ -203,6 +205,17 @@ def create_app(ctx: AppContext) -> Flask:
 
         return wrapper
 
+    # ---------- 健康检查 ----------
+    @app.route("/healthz")
+    def healthz():
+        """容器 HEALTHCHECK 用：端口活着，且调度器还在产出检测结果。
+
+        不要求登录（容器内环回访问），只暴露时间戳与布尔/计数，不含任何配置。
+        调度线程卡死时这里会在两个检测周期后返回 503，docker ps 直接可见。
+        """
+        info = ctx.health_view()
+        return jsonify(info), (200 if info["ok"] else 503)
+
     # ---------- 登录 ----------
     @app.route("/login", methods=["GET", "POST"])
     def login():
@@ -305,6 +318,7 @@ def create_app(ctx: AppContext) -> Flask:
             spark=_sparkline(series),
             consumables=consumables,
             consumables_at=consumables_at,
+            health=ctx.health_view(),
         )
 
     # ---------- 设备配置 ----------
@@ -313,19 +327,44 @@ def create_app(ctx: AppContext) -> Flask:
     def devices():
         active = ctx.runtime.active_provider()
         force = request.args.get("refresh") == "1"
+        # 标签页走服务端参数：刷新、保存后都能停在原来的页签，也便于直接收藏。
+        tab = request.args.get("tab", "devices")
+        if tab not in ("devices", "profiles"):
+            tab = "devices"
         cached_devices, fetch_error = ctx.devices_view(force_refresh=force)
         devices_copy = copy.deepcopy(cached_devices)
         devices_copy, report = ctx.resolver.apply(devices_copy)
         profiles = ctx.storage.all_profiles()
-        aliases = ctx.storage.all_name_aliases(active)
+        # 档案 -> 关联设备数：档案和设备是 N:1，分开成两个页签后必须给出对应关系，
+        # 否则用户会以为"档案页里的行"就是设备本身。
+        alias_counts: dict[str, int] = {}
+        for row in ctx.storage.all_name_aliases():
+            key = str(row.get("canonical_key") or "")
+            if key:
+                alias_counts[key] = alias_counts.get(key, 0) + 1
+        # 配置弹窗直接按档案 key 取全量字段，避免把 8 个值塞进 data-* 属性
+        profiles_map = {
+            p.canonical_key: {
+                "display_name": p.display_name,
+                "group": p.group,
+                "ignored": p.ignored,
+                "offline_threshold": p.offline_threshold,
+                "muted": p.muted,
+                "muted_until": p.muted_until,
+                "raw_name": p.raw_name,
+            }
+            for p in profiles
+        }
         return render_template(
             "devices.html",
             user=session.get("user"),
             devices=devices_copy,
             match_report=report,
             profiles=profiles,
-            aliases=aliases,
+            profiles_map=profiles_map,
+            alias_counts=alias_counts,
             active=active,
+            tab=tab,
             error=fetch_error,
         )
 
@@ -353,8 +392,25 @@ def create_app(ctx: AppContext) -> Flask:
         key = canonical_name(raw_key)
         if not key:
             return jsonify({"ok": False, "message": "设备标识不能为空或全为符号"}), 400
+        # 临时静音：留空 = 保持原值（否则每次保存档案都会把维护窗口清掉），
+        # 0 = 取消，正数 = 从现在起多少分钟。
+        mute_raw = request.form.get("mute_minutes", "").strip()
+        muted_until = None
+        if mute_raw:
+            try:
+                minutes = int(mute_raw, 10)
+            except ValueError:
+                return jsonify({"ok": False, "message": "临时静音时长必须是整数分钟"}), 400
+            if minutes < 0 or minutes > 10080:
+                return jsonify({"ok": False, "message": "临时静音时长必须在 0 ~ 10080 分钟之间"}), 400
+            if minutes > 0:
+                muted_until = (datetime.now() + timedelta(minutes=minutes)).isoformat(
+                    timespec="seconds")
+        else:
+            existing = {p.canonical_key: p for p in ctx.storage.all_profiles()}.get(key)
+            muted_until = existing.muted_until if existing else None
         ctx.storage.save_profile(key, display or raw_name or raw_key or key,
-                                 group, ignored, threshold, muted, raw_name)
+                                 group, ignored, threshold, muted, raw_name, muted_until)
         return jsonify({"ok": True, "message": "档案已保存"})
 
     @app.route("/api/profile/delete", methods=["POST"])
@@ -367,6 +423,89 @@ def create_app(ctx: AppContext) -> Flask:
             return jsonify({"ok": False, "message": "设备标识不能为空或全为符号"}), 400
         ctx.storage.delete_profile(key)
         return jsonify({"ok": True, "message": "档案已删除"})
+
+    @app.route("/api/profile/batch", methods=["POST"])
+    @login_required
+    def api_profile_batch():
+        """批量改档案的 5 个字段：分组、阈值、忽略、静音、临时静音。
+
+        只写请求里明确给出的项——没传的字段保持原值。批量操作最怕"以为改了
+        但没改"和"以为没动却被清空"，所以忽略/静音用 keep/on/off 三态，
+        分组和阈值另给"清空"开关，并把"设备 -> 档案"的合并结果如实返回。
+        """
+        keys: list[str] = []
+        for raw in request.form.getlist("key"):
+            key = canonical_name(raw)
+            if key and key not in keys:
+                keys.append(key)
+        if not keys:
+            return jsonify({"ok": False, "message": "请先勾选要配置的设备"}), 400
+        if len(keys) > 300:
+            return jsonify({"ok": False, "message": "一次最多配置 300 个档案"}), 400
+
+        changes: dict[str, object] = {}
+        group = request.form.get("group", "").strip()
+        if group:
+            changes["group_name"] = group
+        if request.form.get("group_clear") == "on":
+            changes["group_name"] = ""
+
+        threshold_raw = request.form.get("offline_threshold", "").strip()
+        if threshold_raw:
+            try:
+                threshold = int(threshold_raw, 10)
+            except ValueError:
+                return jsonify({"ok": False, "message": "单设备阈值必须是正整数"}), 400
+            if threshold < 1:
+                return jsonify({"ok": False, "message": "单设备阈值必须不小于 1"}), 400
+            changes["offline_threshold"] = threshold
+        if request.form.get("threshold_clear") == "on":
+            changes["offline_threshold"] = None
+
+        for field in ("ignored", "muted"):
+            mode = request.form.get(field, "keep")
+            if mode == "on":
+                changes[field] = 1
+            elif mode == "off":
+                changes[field] = 0
+            elif mode != "keep":
+                return jsonify({"ok": False, "message": "忽略/静音取值无效"}), 400
+
+        mute_raw = request.form.get("mute_minutes", "").strip()
+        if mute_raw:
+            try:
+                minutes = int(mute_raw, 10)
+            except ValueError:
+                return jsonify({"ok": False, "message": "临时静音时长必须是整数分钟"}), 400
+            if minutes < 0 or minutes > 10080:
+                return jsonify({
+                    "ok": False, "message": "临时静音时长必须在 0 ~ 10080 分钟之间",
+                }), 400
+            changes["muted_until"] = (
+                (datetime.now() + timedelta(minutes=minutes)).isoformat(timespec="seconds")
+                if minutes > 0 else None
+            )
+
+        if not changes:
+            return jsonify({"ok": False, "message": "没有选择要修改的项"}), 400
+
+        existing = {p.canonical_key for p in ctx.storage.all_profiles()}
+        known = [k for k in keys if k in existing]
+        skipped = len(keys) - len(known)
+        if not known:
+            return jsonify({
+                "ok": False,
+                "message": "所选设备都还没有档案，请先「一键关联待关联」或在设备上点「配置」新建",
+            }), 400
+        updated = ctx.storage.update_profiles(known, changes)
+        log.info("批量更新档案 %d 个（请求 %d 个，跳过 %d 个），字段：%s",
+                 updated, len(keys), skipped, "、".join(sorted(changes)))
+        message = f"已更新 {updated} 个档案"
+        if skipped:
+            message += f"，{skipped} 个尚未关联已跳过"
+        return jsonify({
+            "ok": True, "updated": updated, "skipped": skipped, "message": message,
+        })
 
     @app.route("/api/profile/alias", methods=["POST"])
     @login_required
@@ -494,6 +633,64 @@ def create_app(ctx: AppContext) -> Flask:
             message="已切换，下一次检测起生效" if request.method == "POST" else "",
         )
 
+    @app.route("/api/datasource/test", methods=["POST"])
+    @login_required
+    def api_datasource_test():
+        """用表单里的值试连一次：不落库、不切换当前数据源。
+
+        现在只有 Bark 有「发送测试通知」；HA 填错地址/令牌要等下一轮检测
+        才暴露，米家 token 状态也只在扫码页显示。
+        """
+        target = request.form.get("provider", "").strip()
+        if target not in ("mijia_cloud", "home_assistant"):
+            return jsonify({"ok": False, "message": "未知数据源"}), 400
+        cfg = ctx.runtime.snapshot()
+        cfg.setdefault("provider", {})["active"] = target
+        ha = cfg["provider"].setdefault("home_assistant", {})
+        if request.form.get("ha_clear") == "on":
+            ha["url"] = ""
+            ha["token"] = ""
+        ha_url = request.form.get("ha_url", "").strip()
+        ha_token = request.form.get("ha_token", "").strip()
+        if ha_url:
+            if not ha_url.lower().startswith(("http://", "https://")):
+                return jsonify({
+                    "ok": False,
+                    "message": "HA 地址必须以 http:// 或 https:// 开头",
+                }), 400
+            ha["url"] = ha_url.rstrip("/")
+        if ha_token:
+            ha["token"] = ha_token
+
+        if target == "mijia_cloud":
+            info = ctx.login_service.token_info()
+            if not info.get("has_token"):
+                return jsonify({
+                    "ok": False,
+                    "message": "米家云尚未登录或认证文件损坏，请先到「扫码登录」扫码",
+                }), 400
+        elif not str(ha.get("url") or "").strip():
+            return jsonify({"ok": False, "message": "HA 地址为空，请先填写"}), 400
+        elif not str(ha.get("token") or "").strip():
+            return jsonify({"ok": False, "message": "HA 令牌为空，请先填写"}), 400
+
+        # 试连只发一次请求：默认重试两次会把等待时间放大到 20 秒以上
+        cfg["provider"].setdefault("mijia_cloud", {})["retries"] = 1
+        ha["retries"] = 1
+        try:
+            result = build_provider(cfg).fetch()
+        except Exception as exc:
+            return jsonify({
+                "ok": False,
+                "message": f"连接失败：{type(exc).__name__}: {exc}",
+            }), 502
+        if not result.ok:
+            return jsonify({"ok": False, "message": result.error or "连接失败"}), 502
+        return jsonify({
+            "ok": True,
+            "message": f"连接成功：读到 {result.total} 台设备/实体",
+        })
+
     # ---------- 扫码 ----------
     @app.route("/login-mijia")
     @login_required
@@ -608,7 +805,7 @@ def create_app(ctx: AppContext) -> Flask:
         if problem:
             return jsonify({"ok": False, "message": problem}), 400
         notifier = BarkNotifier(bark_cfg)
-        event = Event(kind="heartbeat", title="miNotifier 测试通知",
+        event = Event(kind="heartbeat", title="mi-notifier 测试通知",
                       message="收到这条说明 Bark 配置正确，可忽略。")
         if notifier.send(event):
             return jsonify({
@@ -675,11 +872,17 @@ def create_app(ctx: AppContext) -> Flask:
     @app.route("/report")
     @login_required
     def report():
+        # 报告页改为结构化渲染：直接把 Markdown 原文塞进 <pre> 时，表格和
+        # ## 标题全是未渲染的符号，看不出重点。原文仍保留在折叠区供复制。
+        result = ctx.last_result
+        provider = result.provider if result else ctx.runtime.active_provider()
         return render_template(
             "report.html",
             user=session.get("user"),
             report=ctx.last_report,
             events=ctx.last_events,
+            result=result,
+            checks=ctx.storage.recent_checks(provider, limit=12),
         )
 
     @app.route("/api/check/run", methods=["POST"])
@@ -688,7 +891,8 @@ def create_app(ctx: AppContext) -> Flask:
         try:
             # dry_run：手动检测只是预览，不推进离线计数、不置已通知标记、
             # 不写历史，否则定时检测会因标记已通知而永远不再推送（吞告警）。
-            result, events, text = ctx.run_check(notify=False, dry_run=True)
+            # 服务端另有 30 秒节流：前端只禁用按钮，挡不住脚本/多标签连点。
+            result, events, text = ctx.run_manual_check()
             return jsonify({
                 "ok": True,
                 "total": result.total,
@@ -697,7 +901,9 @@ def create_app(ctx: AppContext) -> Flask:
                 "error": result.error,
                 "report": text,
             })
-        except RuntimeError as exc:
+        except CheckThrottled as exc:
+            return jsonify({"ok": False, "message": str(exc)}), 429
+        except CheckBusy as exc:
             return jsonify({"ok": False, "message": str(exc)}), 409
 
     return app

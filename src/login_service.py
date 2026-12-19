@@ -190,7 +190,7 @@ class LoginService:
                     qr_url=_safe_qr(login_url),
                     qr_image=qr_image,
                 )
-                log.info("二维码已生成，等待扫码（链接：%s）", qr_image)
+                log.info("二维码已生成，等待扫码（%d 字节）", len(qr_image))
 
                 if not hasattr(api, "_complete_qr_login"):
                     raise RuntimeError(

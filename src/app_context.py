@@ -22,7 +22,20 @@ from .storage import Storage
 log = logging.getLogger(__name__)
 
 
+class CheckBusy(RuntimeError):
+    """已有检测在跑（调度器与手动检测撞车）"""
+
+
+class CheckThrottled(RuntimeError):
+    """手动检测过于频繁"""
+
+
 class AppContext:
+    # 手动检测的最小间隔：米家云有频控，连点会触发限流甚至影响 token
+    MANUAL_CHECK_MIN_SECONDS = 30
+    # 同一轮达到阈值的离线设备达到该数量时，合并成一条摘要推送
+    OFFLINE_DIGEST_MIN = 3
+
     def __init__(self, config_path: str | None = None, base_cfg: dict | None = None):
         # 支持复用 main 已加载的配置，避免重复读盘；不传则自行加载
         self.base_cfg = base_cfg if base_cfg is not None else cfgmod.load_config(config_path)
@@ -47,6 +60,11 @@ class AppContext:
         self._consumables_cache: list = []
         self._consumables_at: Optional[datetime] = None
         self._last_prune_at: Optional[datetime] = None
+        self._last_manual_at: Optional[datetime] = None
+        self.started_at = datetime.now()
+        # 检测周期（秒），由 main.start_scheduler 按 cron 算好后写入；
+        # /healthz 用它判断"多久没检测就算调度器卡死"。
+        self.expected_period_seconds: Optional[float] = None
 
         self.login_service = self._make_login_service()
 
@@ -247,7 +265,7 @@ class AppContext:
         """
         with self._lock:
             if self._check_running:
-                raise RuntimeError("已有检测任务运行中")
+                raise CheckBusy("已有检测任务运行中")
             self._check_running = True
         try:
             result = self._precheck_auth()
@@ -292,12 +310,41 @@ class AppContext:
             # 先补发上一轮没送达的告警，再处理本轮新事件
             if notifiers and not dry_run:
                 self._retry_pending(notifiers)
-            for event in events:
-                sent = False
+
+            # 同一轮多台设备离线时合并成一条摘要：Bark 连发会被限流，
+            # 逐台推送既刷屏又容易丢消息。逐台事件仍照常入库，历史粒度不丢。
+            digest: Optional[Event] = None
+            covered: set[int] = set()
+            if notifiers and not dry_run:
+                offline_events = [e for e in events if e.kind == "device_offline"]
+                if len(offline_events) >= self.OFFLINE_DIGEST_MIN:
+                    digest = self._build_digest(offline_events)
+                    covered = {id(e) for e in offline_events}
+            digest_sent = False
+            if digest is not None:
                 for notifier in notifiers:
-                    if notifier.should_send(event) and notifier.send(event):
-                        sent = True
+                    if notifier.should_send(digest) and notifier.send(digest):
+                        digest_sent = True
                         break
+                try:
+                    self.storage.record_event(digest, notified=digest_sent)
+                except Exception:
+                    log.exception("事件落库失败：%s", digest.kind)
+
+            for event in events:
+                if id(event) in covered:
+                    # 摘要已经代表这几条，不再逐条推送，但入库时标记实际送达情况
+                    sent = digest_sent
+                else:
+                    sent = False
+                    for notifier in notifiers:
+                        if notifier.should_send(event) and notifier.send(event):
+                            sent = True
+                            break
+                    # 心跳失败说明"存活证明"没送出去：必须显式报错，
+                    # 否则服务静默死掉时用户什么也收不到，却以为一切正常。
+                    if not sent and event.kind == "heartbeat" and not dry_run:
+                        log.warning("心跳通知未能送达（Bark 未启用或推送失败），请检查通知设置")
                 if not dry_run:
                     try:
                         self.storage.record_event(event, notified=sent)
@@ -324,6 +371,66 @@ class AppContext:
         finally:
             with self._lock:
                 self._check_running = False
+
+    def _build_digest(self, events: list[Event]) -> Event:
+        """把同一轮的多条离线事件合成一条摘要"""
+        names = [e.title.split("：", 1)[-1] for e in events]
+        listed = "、".join(names[:8])
+        if len(names) > 8:
+            listed += f" 等 {len(names)} 台"
+        return Event(
+            kind="offline_digest",
+            title=f"{len(events)} 台设备离线",
+            message=(
+                f"本轮检测有 {len(events)} 台设备达到离线阈值：{listed}。"
+                "逐台详情见后台「事件历史」。"
+            ),
+            detail={"count": len(events), "devices": names},
+        )
+
+    def run_manual_check(self) -> tuple[CheckResult, list[Event], str]:
+        """Web「立即检测」：dry_run 预览 + 服务端节流。
+
+        前端只在请求期间禁用按钮，脚本或多标签页仍可连点；米家云有频控，
+        连点会触发限流甚至影响 token。节流放在服务端，与 devices_view 一致。
+        """
+        now = datetime.now()
+        with self._lock:
+            last = self._last_manual_at
+        if last is not None:
+            remain = self.MANUAL_CHECK_MIN_SECONDS - (now - last).total_seconds()
+            if remain > 0:
+                raise CheckThrottled(f"手动检测过于频繁，请 {int(remain) + 1} 秒后再试")
+        result = self.run_check(notify=False, dry_run=True)
+        with self._lock:
+            self._last_manual_at = now
+        return result
+
+    def health_view(self) -> dict:
+        """容器健康检查与概览页共用：区分"Web 活着"与"调度器还在干活"。
+
+        只探 /login 的话，调度线程卡死时容器依然 healthy，只能等 24 小时
+        一次的心跳推送才发现；这里直接看"最近一次检测距今多久"。
+        """
+        now = datetime.now()
+        last = self._last_result.checked_at if self._last_result else None
+        period = float(self.expected_period_seconds or 300)
+        stale_after = max(period * 2, 600.0)
+        if last is None:
+            # 刚启动、首次检测还没跑完：给一个宽限期，避免容器启动即 unhealthy
+            age = None
+            ok = (now - self.started_at).total_seconds() < 300
+        else:
+            age = (now - last).total_seconds()
+            ok = age <= stale_after
+        return {
+            "ok": ok,
+            "last_check": last.isoformat(timespec="seconds") if last else None,
+            "age_seconds": None if age is None else int(age),
+            "stale_after_seconds": int(stale_after),
+            "checking": self._check_running,
+            "heartbeat": self.storage.get_meta("last_heartbeat"),
+        }
 
     @property
     def last_result(self) -> Optional[CheckResult]:

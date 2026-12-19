@@ -3,6 +3,18 @@
 set -eu
 cd "$(dirname "$0")"
 
+# 脚本可能放在项目根（分发包）也可能放在 dist/（仓库里），统一以 Dockerfile 定位项目根。
+# 否则在仓库根执行 sh dist/deploy-on-nas.sh 时，compose 会在 dist/ 里构建，
+# 报 "open Dockerfile: no such file or directory"。
+if [ ! -f Dockerfile ] && [ -f ../Dockerfile ]; then
+  cd ..
+fi
+if [ ! -f docker-compose.yml ] || [ ! -f Dockerfile ]; then
+  echo "未找到 docker-compose.yml 或 Dockerfile（当前目录：$(pwd)）"
+  echo "请把整个项目目录上传到 NAS 后再执行本脚本；只上传 dist/ 里的脚本无法构建镜像。"
+  exit 1
+fi
+
 if ! command -v docker >/dev/null 2>&1; then
   echo "未找到 docker：请先在 QTS 安装并启动 Container Station，并开启 NAS SSH 服务"
   exit 1
@@ -70,18 +82,38 @@ ACCESS_PORT="$(sed -n 's|.*"\([0-9][0-9]*\):[0-9][0-9]*".*|\1|p' docker-compose.
 if [ "$ACCESS_PORT" = "80" ]; then PORT_SUFFIX=""; else PORT_SUFFIX=":$ACCESS_PORT"; fi
 
 # 国内 NAS 直连 registry-1.docker.io 常因 IPv6 解析超时而构建失败。
-# 若本地没有基础镜像，先从国内加速器拉取并打回原 tag，build 就不再访问 Docker Hub。
-if ! docker image inspect python:3.12-slim >/dev/null 2>&1; then
-  echo "本地缺少 python:3.12-slim，尝试从国内加速器预拉…"
-  if docker pull docker.1ms.run/library/python:3.12-slim; then
-    docker tag docker.1ms.run/library/python:3.12-slim python:3.12-slim
-    echo "已从毫秒镜像拉取基础镜像"
-  elif docker pull docker.xuanyuan.me/library/python:3.12-slim; then
-    docker tag docker.xuanyuan.me/library/python:3.12-slim python:3.12-slim
-    echo "已从轩辕镜像拉取基础镜像"
-  else
-    echo "预拉失败：请在 Container Station 的 docker.json 中配置 registry-mirrors 后重试"
+# 优先用本地已有的基础镜像，找不到才从国内加速器拉取并打回原 tag，
+# 这样 build 阶段不再访问 Docker Hub。
+BASE="python:3.12-slim-bookworm"
+
+ensure_base_image() {
+  if docker image inspect "$BASE" >/dev/null 2>&1; then
+    echo "本地已有 $BASE，跳过拉取"
+    return 0
   fi
+  found="$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
+    | grep -E '^python:3\.12(\.[0-9]+)?-slim(-bookworm)?$' | head -1 || true)"
+  if [ -n "$found" ]; then
+    echo "复用本地镜像 $found → $BASE（发行版以本地副本为准，不重新拉取）"
+    docker tag "$found" "$BASE"
+    return 0
+  fi
+  echo "本地没有可用的 python:3.12 slim 镜像，尝试从国内加速器预拉…"
+  for src in \
+    docker.1ms.run/library/python:3.12-slim-bookworm \
+    docker.xuanyuan.me/library/python:3.12-slim-bookworm \
+    docker.1ms.run/library/python:3.12-slim; do
+    if docker pull "$src"; then
+      docker tag "$src" "$BASE"
+      echo "已从 $src 拉取并打 tag：$BASE"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if ! ensure_base_image; then
+  echo "预拉失败：请在 Container Station 的 docker.json 中配置 registry-mirrors 后重试"
 fi
 
 $DC up -d --build
@@ -101,10 +133,10 @@ if command -v curl >/dev/null 2>&1; then
     echo "警告：$ACCESS_PORT 端口无响应。若日志出现「无法绑定端口 80」，"
     echo "      说明 sysctls 未生效：改用 ports 映射 80:80，"
     echo "      或把 .env 的 WEB_PORT 改回 8080（此时 ports 写 80:8080）。"
-    $DC logs --tail 20 minotifier 2>/dev/null || true
+    $DC logs --tail 20 mi-notifier 2>/dev/null || true
   fi
 fi
 
 echo "首次设置密码需要下面的令牌（也在容器日志里）："
 grep '^WEB_SETUP_TOKEN=' .env || true
-$DC logs minotifier 2>/dev/null | grep WEB_SETUP_TOKEN || true
+$DC logs mi-notifier 2>/dev/null | grep WEB_SETUP_TOKEN || true

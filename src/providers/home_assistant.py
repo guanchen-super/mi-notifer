@@ -2,6 +2,10 @@
 
 依赖用户自行在 NAS 上部署 HA，并安装 Xiaomi Home / Xiaomi Miot Auto 集成。
 HA 中实体状态为 unavailable 表示设备或集成不可达，unknown 表示无读数（不算离线）。
+
+这里只做"一个实体 -> 一台设备"的映射；同一台设备的多个实体如何折叠成一次
+判定，统一交给 detector 按设备档案做（/api/states 不返回 device_id，
+provider 层拿不到实体归属关系）。
 """
 from __future__ import annotations
 
@@ -32,7 +36,6 @@ class HomeAssistantProvider(DeviceProvider):
         self.domains = [d.lower() for d in cfg.get("include_domains") or []]
         regex = cfg.get("include_entity_regex") or ""
         self.entity_re = re.compile(regex, re.IGNORECASE) if regex else None
-        self.aggregation = cfg.get("aggregation", "all_unavailable")
         self.timeout = int(cfg.get("timeout_seconds", 15))
         self.retries = max(1, int(cfg.get("retries", 2)))
 
@@ -72,7 +75,13 @@ class HomeAssistantProvider(DeviceProvider):
         return result
 
     def _fill(self, result: CheckResult, states: list[dict]) -> None:
-        grouped: dict[str, list[dict]] = {}
+        """一个实体产出一台设备。
+
+        早期实现在这里用 attrs["device_id"] 分组再按 aggregation 折叠，但
+        /api/states 并不返回 device_id，每组的实体数恒为 1，那段逻辑等于
+        第二份口径（且绕过了 config.normalize_aggregation）。现在聚合只有
+        detector 一处：它按设备档案把同一台设备的多个实体折成一次判定。
+        """
         for entity in states:
             if not isinstance(entity, dict):
                 continue
@@ -86,38 +95,18 @@ class HomeAssistantProvider(DeviceProvider):
                 continue
 
             attrs = entity.get("attributes") or {}
-            # 优先用 HA 设备注册表里的 device_id 聚合，没有则用实体 ID
-            device_key = str(attrs.get("device_id") or entity_id)
-            grouped.setdefault(device_key, []).append(entity)
-
-        for device_key, entities in grouped.items():
-            states_list = [str(e.get("state", "")) for e in entities]
-            all_unavailable = all(s == UNAVAILABLE for s in states_list)
-            any_unavailable = any(s == UNAVAILABLE for s in states_list)
-            if all_unavailable:
-                state = DeviceState.OFFLINE
-            elif any_unavailable and self.aggregation == "any_unavailable":
-                state = DeviceState.OFFLINE
-            else:
-                state = DeviceState.ONLINE
-
-            primary = entities[0]
-            attrs = primary.get("attributes") or {}
-            name = str(attrs.get("friendly_name") or device_key)
-            # friendly_name 常带属性后缀（如 "客厅灯 亮度"），多实体时取设备级名称的首段
-            if len(entities) > 1 and " " in name:
-                name = name.split(" ", 1)[0]
-
+            raw_state = str(entity.get("state", ""))
+            # unavailable = 设备/集成不可达；unknown 表示暂时没有读数，不算离线
+            state = (
+                DeviceState.OFFLINE if raw_state == UNAVAILABLE else DeviceState.ONLINE
+            )
             result.devices.append(
                 Device(
-                    did=device_key,
-                    name=name,
+                    did=entity_id,
+                    name=str(attrs.get("friendly_name") or entity_id),
                     model=str(attrs.get("model") or attrs.get("integration") or ""),
                     state=state,
-                    raw={
-                        "entity_ids": [e.get("entity_id") for e in entities],
-                        "states": states_list,
-                    },
+                    raw={"entity_id": entity_id, "ha_state": raw_state},
                 )
             )
-        log.info("拉取到 %d 台设备实体组（HA），域过滤=%s", len(result.devices), self.domains or "全部")
+        log.info("拉取到 %d 个 HA 实体（域过滤=%s）", len(result.devices), self.domains or "全部")

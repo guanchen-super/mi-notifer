@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 SOUND_MAP: dict[str, str] = {
     "device_offline": "alarm",
     "device_recovered": "glass",
+    "offline_digest": "alarm",
     "cloud_degraded": "warning",
     "cloud_recovered": "glass",
     "provider_error": "error",
@@ -67,7 +68,7 @@ class BarkNotifier(Notifier):
     def __init__(self, cfg: dict):
         self.server = str(cfg.get("server", "https://api.day.app")).rstrip("/")
         self.key = str(cfg.get("key", "")).strip()
-        self.group = str(cfg.get("group", "miNotifier"))
+        self.group = str(cfg.get("group", "mi-notifier"))
         self.enabled = bool(cfg.get("enabled", False))
         self.timeout = int(cfg.get("timeout_seconds", 10))
         # 最近一次失败的详情。Web「发送测试通知」要把 HTTP 状态码与响应体回显给用户，
