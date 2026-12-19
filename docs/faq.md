@@ -59,6 +59,24 @@ sh dist/backup-on-nas.sh restore <stamp>
 但**它们没有在真实 HA 环境实测过**，只按官方 REST 文档实现，字段与行为可能有偏差。
 切换前先用「数据源 → 测试连接」确认；出问题请以米家云为准。
 
+## CI 一直卡在 "Set up job" / 没有可用 runner
+
+Gitea Actions 需要一台 runner。卡在 `Set up job` 说明任务容器起不来：
+
+- runner 主机拉不到 `docker.gitea.com/runner-images:ubuntu-latest`（国内常见）——先在那台机器上 `docker pull` 一次；
+- runner 是 ARM Mac 而镜像是 amd64，模拟运行极慢，建议换成 Linux x86_64 的 runner；
+- runner 的名字（如 `mac-arm-runner`）和标签（`ubuntu-latest`）是**注册时**指定的，不是仓库里的配置。
+  改名/删除在 Gitea「设置 → Actions → Runner」。
+
+镜像打包任务还需要 runner 能访问 Docker（挂载 `/var/run/docker.sock`）。
+做不到时，在 NAS 上手动构建即可：
+
+```bash
+IMAGE_REPO=ghcr.io/<owner>/mi-notifier TAG=v1.0.0 sh dist/publish-image.sh
+```
+
+不需要 CI 时，仓库 Settings → Actions 关掉即可，提交不受影响。
+
 ## 为什么没有 HTTPS？能放公网吗？
 
 不能。项目没有 TLS、没有 WAF，也没有防重放之外的额外加固。放公网意味着米家 token 和 Bark key 随时可能被拿走。

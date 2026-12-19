@@ -50,7 +50,7 @@ docker compose up -d
 ```
 
 自己发布镜像：`IMAGE_REPO=ghcr.io/<owner>/mi-notifier TAG=v1.0.0 sh dist/publish-image.sh`。
-打 `v*` tag 时 `.gitea/workflows/release.yml` 也会自动构建并推送（需要配置 3 个 secrets，见该文件头注释）。
+打 `v*` tag 时 `.gitea/workflows/ci.yml` 会先跑测试，通过后再构建并推送镜像（需配置 3 个 secrets，见该文件头注释）。
 
 遇到问题先跑 `python -m src.main --doctor`，或看 [docs/faq.md](docs/faq.md)。
 

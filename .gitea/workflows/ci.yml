@@ -1,8 +1,18 @@
-name: tests
+name: ci
+
+# 一条流水线做两件事：
+#   1. 每次 push / PR：静态检查 + 回归测试；
+#   2. 打 v* 标签时：测试通过后再构建并推送镜像。
+#
+# 镜像任务需要 runner 能访问 Docker（挂载 /var/run/docker.sock），
+# 并配置 secrets：IMAGE_REPO（完整仓库地址）、REGISTRY_USER、REGISTRY_TOKEN。
+# 没有配置时会明确失败并给出提示，而不是静默跳过。
+# 如果 runner 无法构建镜像，可在 NAS 上手动执行 dist/publish-image.sh。
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -20,3 +30,41 @@ jobs:
         run: ruff check src
       - name: 回归测试
         run: python -m pytest -q
+
+  image:
+    needs: test
+    # 普通提交只跑测试；只有 v1.2.3 这类标签才打包镜像
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检查 registry 配置
+        env:
+          IMAGE_REPO: ${{ secrets.IMAGE_REPO }}
+        run: |
+          if [ -z "$IMAGE_REPO" ]; then
+            echo "缺少 secrets.IMAGE_REPO（以及 REGISTRY_USER / REGISTRY_TOKEN）" >&2
+            echo "到仓库 Settings → Actions → Secrets 配置后重新打标签" >&2
+            exit 1
+          fi
+
+      - name: 登录 registry
+        env:
+          IMAGE_REPO: ${{ secrets.IMAGE_REPO }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -eu
+          REGISTRY="${IMAGE_REPO%%/*}"
+          echo "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
+
+      - name: 构建并推送
+        env:
+          IMAGE_REPO: ${{ secrets.IMAGE_REPO }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          docker build -t "$IMAGE_REPO:$TAG" -t "$IMAGE_REPO:latest" .
+          docker push "$IMAGE_REPO:$TAG"
+          docker push "$IMAGE_REPO:latest"
