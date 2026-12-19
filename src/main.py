@@ -139,21 +139,6 @@ def _default_web_port() -> int:
         return 80
 
 
-def _warn_notify_config(ctx: AppContext) -> None:
-    """启动时就把 Bark 配置问题指出来。
-
-    原来只有第一次推送失败时日志里才有 HTTP 400，用户得自己猜是 key 填错、
-    还是占位文案没替换。这里提前校验格式，日志里直接说清楚。
-    """
-    if not ctx.runtime.get("notify.bark.enabled"):
-        return
-    from .notifiers.bark import validate_bark_key
-
-    problem = validate_bark_key(str(ctx.runtime.get("notify.bark.key", "") or ""))
-    if problem:
-        log.error("Bark 推送配置无效：%s；请修正 BARK_KEY 或在后台「通知设置」重新填写", problem)
-
-
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="米家设备在线检测、报告与通知服务")
     parser.add_argument("--config", help="配置文件路径")
@@ -178,19 +163,52 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"配置加载失败：{exc}", file=sys.stderr)
         return 2
     setup_logging(cfg.get("log_level", "INFO"))
+    # "改了配置没生效"最常见的原因是改错了文件：启动时把实际读取的路径和
+    # 修改时间写进日志，配合 docker compose restart 就能确认改动是否被读到。
+    try:
+        cfg_file = cfgmod.resolve_config_path(args.config)
+        stamp = datetime.fromtimestamp(cfg_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        log.info("使用配置文件：%s（修改于 %s）", cfg_file, stamp)
+        if cfg_file.name == "config.example.yaml":
+            # 没挂载/没创建时用的回退值：能启动，但用户的修改不会落在这里
+            log.warning(
+                "未找到 config.yaml，正在使用示例配置；改动不会保存，"
+                "建议创建 %s（或运行 dist/deploy-on-nas.sh）",
+                args.config or cfgmod.DEFAULT_CONFIG_PATH,
+            )
+    except Exception as exc:  # 日志用，不能因此影响启动
+        log.debug("无法读取配置文件元信息：%s", exc)
     ctx = AppContext(args.config, base_cfg=cfg)  # 复用已加载配置，避免重复读盘
 
     if args.validate:
-        errors = cfgmod.validate(ctx.runtime.snapshot())
-        if errors:
-            for err in errors:
+        # 校验的是"生效配置"（含 Web 覆盖与环境变量），不是原始文件；
+        # 与启动口径一致：致命项失败，提示项只警告。
+        snap = ctx.runtime.snapshot()
+        fatal = cfgmod.validate_fatal(snap)
+        advisory = cfgmod.validate_advisory(snap)
+        for err in advisory:
+            log.warning("配置提示：%s", err)
+        if fatal:
+            for err in fatal:
                 log.error("配置错误：%s", err)
             return 2
-        print("配置校验通过")
+        print("配置校验通过" + (f"（{len(advisory)} 条提示，不影响启动）" if advisory else ""))
         return 0
 
-    # --validate 已由 config.validate 报过同一问题，其余模式在这里提示一次
-    _warn_notify_config(ctx)
+    # 致命配置错误拒绝启动：带着错误参数跑，告警结论就是错的。
+    # Bark/耗材这类"能启动但功能不完整"的问题只记日志——首次部署 key 还没填
+    # 是常态，不能因此连 Web 后台都进不去。
+    # --login 只碰认证文件，与检测参数无关，不受这条约束。
+    if not args.login:
+        snap = ctx.runtime.snapshot()
+        fatal = cfgmod.validate_fatal(snap)
+        for err in fatal + cfgmod.validate_advisory(snap):
+            log.error("配置错误：%s", err)
+        if fatal:
+            print("配置有误，已拒绝启动（修正后重试；可用 --validate 预检）：", file=sys.stderr)
+            for err in fatal:
+                print(f"  - {err}", file=sys.stderr)
+            return 2
 
     if args.login:
         # 命令行模式直接走库的终端二维码流程，不依赖未启动的 Web 后台

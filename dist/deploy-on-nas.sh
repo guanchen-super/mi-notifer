@@ -75,9 +75,15 @@ mkdir -p "$DATA_HOST" 2>/dev/null || echo "警告：无法创建 $DATA_HOST，�
 # 缺失时 Docker 会建一个同名目录，应用启动直接报"配置路径是目录"。
 CONFIG_FILE="$DATA_HOST/config/config.yaml"
 if [ -d "$CONFIG_FILE" ]; then
-  echo "错误：$CONFIG_FILE 是目录（Docker 在文件缺失时建的空目录）。"
-  echo "      确认目录为空后执行 rmdir \"$CONFIG_FILE\"，再重新运行本脚本。"
-  exit 1
+  # Docker 在宿主机缺文件时会建同名目录。空目录直接删掉自愈；
+  # 非空目录可能是用户自己放的，保留并报错——绝不递归删除。
+  if rmdir "$CONFIG_FILE" 2>/dev/null; then
+    echo "已删除 Docker 建出来的空目录：$CONFIG_FILE"
+  else
+    echo "错误：$CONFIG_FILE 是目录且非空（Docker 在文件缺失时建的同名目录）。"
+    echo "      确认里面没有需要保留的文件后手动 rmdir，再重新运行本脚本。"
+    exit 1
+  fi
 fi
 if [ ! -f "$CONFIG_FILE" ]; then
   mkdir -p "$(dirname "$CONFIG_FILE")" 2>/dev/null || true

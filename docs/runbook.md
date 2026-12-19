@@ -44,6 +44,25 @@ docker compose restart mi-notifier      # 进程启动时才读配置，restart 
 docker compose run --rm --entrypoint python mi-notifier -m src.main --validate
 ```
 
+**怎么确认改动生效**：启动日志会打印实际读取的文件与它的修改时间：
+
+```bash
+docker compose logs --tail 20 mi-notifier | grep 使用配置文件
+# 使用配置文件：/app/config/config.yaml（修改于 2026-12-19 13:05:02）
+```
+
+时间对得上说明读到了；还是旧时间，说明改的不是这个文件（或没重启）。
+
+**容器不会替你生成配置文件**：文件挂载下，宿主机缺文件会被 Docker 建成同名目录，
+应用直接报"配置路径是目录"并退出。`sh dist/deploy-on-nas.sh` 会在宿主机播种这个文件；
+不想重建容器就手动 `cp config/config.example.yaml` 过去。
+
+**配置写错了会怎样**：
+
+- YAML 语法错误 → 启动失败，日志给出行列（如"第 7 行第 3 列"）；
+- 结构/数值错误（数据源地址、阈值、间隔）→ **拒绝启动**，退出码 2，逐条列出原因；
+- 只是 Bark key 没填 → 照常启动，日志里报错（首次部署仍能进后台配置）。
+
 ### 检测周期
 
 两种写法二选一，`interval_minutes > 0` 时优先于 `cron`：
@@ -60,12 +79,14 @@ detection:
 
 ### 配置优先级（很重要）
 
-`Web 页面保存的设置 > config.yaml > 环境变量/.env`。
+`Web 页面保存的设置 > 环境变量/.env（含 compose 的 environment）> config.yaml`。
 
-- 通知设置页能改的项（阈值、冷却、Bark、HA 通知、存活监控…）一旦在 Web 保存过，就进了
-  数据库的 `settings` 表，**改 config.yaml 不会覆盖它**。
-- 检测周期、时区、数据源地址这类只在 config.yaml 里的项，不受影响。
-- 想让某项回到 config.yaml 的值：在 Web 里重新保存成想要的值（没有"清除覆盖"按钮）。
+- **环境变量高于 YAML**：`.env` 里的 `OFFLINE_THRESHOLD` 会盖掉 `detection.offline_threshold`。
+  改 YAML 前先确认 `.env` 和 compose 里没有同名项，否则会对着被覆盖的配置调半天。
+- 通知设置页能改的项（阈值、冷却、Bark、HA 通知、存活监控…）一旦保存过，就进了
+  数据库的 `settings` 表，**改 config.yaml 和 .env 都不会覆盖它**。
+- 不在 Web 白名单里的项（检测周期 `interval_minutes`/`cron`、时区）只认环境变量和 config.yaml。
+- 想让某项回到配置文件的值：在 Web 里重新保存成目标值（没有"清除覆盖"按钮）。
 
 ## 4. 米家 token
 

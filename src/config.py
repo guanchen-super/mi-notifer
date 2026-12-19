@@ -92,14 +92,23 @@ def _cast(value: str, target: type) -> Any:
     return target(value)
 
 
-def load_config(path: str | Path | None = None) -> dict:
+def resolve_config_path(path: str | Path | None = None) -> Path:
+    """确定实际要读的配置文件：指定的路径不存在时回退到同目录的示例配置。
+
+    单独抽出来，是为了让启动日志能打印"实际用的是哪个文件"——
+    "改了配置没生效"最常见的原因就是改错了文件。
+    """
     cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
-    if not cfg_path.exists():
-        fallback = cfg_path.parent / "config.example.yaml"
-        if fallback.exists():
-            cfg_path = fallback
-        else:
-            raise FileNotFoundError(f"配置文件不存在：{cfg_path}")
+    if cfg_path.exists():
+        return cfg_path
+    fallback = cfg_path.parent / "config.example.yaml"
+    if fallback.exists():
+        return fallback
+    raise FileNotFoundError(f"配置文件不存在：{cfg_path}")
+
+
+def load_config(path: str | Path | None = None) -> dict:
+    cfg_path = resolve_config_path(path)
     if cfg_path.is_dir():
         # 宿主机上漏建 config.yaml 时，Docker 会把 bind mount 建成同名目录。
         # 直接 open() 只会得到 IsADirectoryError，很难从堆栈看出是挂载问题。
@@ -108,8 +117,36 @@ def load_config(path: str | Path | None = None) -> dict:
             "如果是容器里的 bind mount，请先在宿主机创建同名文件，"
             "或注释掉 docker-compose.yml 里那行挂载。"
         )
-    with cfg_path.open("r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f) or {}
+    try:
+        with cfg_path.open("r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except PermissionError as exc:
+        raise RuntimeError(
+            f"没有权限读取配置文件：{cfg_path}。"
+            "容器以 UID 1000 运行，请执行 chmod 644 或 chown 1000:1000 后重试"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(
+            f"配置文件不是 UTF-8 编码：{cfg_path}（{exc.reason}，位置 {exc.start}）"
+        ) from exc
+    except yaml.YAMLError as exc:
+        # 手写 YAML 最常见的错误是缩进/冒号；只说"解析失败"等于没说
+        mark = getattr(exc, "problem_mark", None)
+        where = f"第 {mark.line + 1} 行第 {mark.column + 1} 列" if mark else "未知位置"
+        problem = getattr(exc, "problem", None) or str(exc)
+        raise RuntimeError(
+            f"配置文件 YAML 语法错误（{where}）：{problem}。文件：{cfg_path}"
+        ) from exc
+
+    if data is None:
+        raise RuntimeError(
+            f"配置文件是空的：{cfg_path}（可参考同目录的 config.example.yaml）"
+        )
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"配置文件顶层必须是 key: value 映射，当前是 {type(data).__name__}：{cfg_path}"
+        )
+    cfg = data
 
     for env, (key, target) in ENV_MAP.items():
         if env in os.environ:
@@ -129,7 +166,16 @@ def load_config(path: str | Path | None = None) -> dict:
 
 
 def validate(cfg: dict) -> list[str]:
-    """返回配置错误列表"""
+    """返回全部配置问题（致命项 + 建议项）"""
+    return validate_fatal(cfg) + validate_advisory(cfg)
+
+
+def validate_fatal(cfg: dict) -> list[str]:
+    """会让检测结论不可信的配置：启动时应当拒绝，而不是带病运行。
+
+    例如阈值写成 0、间隔超出范围、数据源缺地址——这类错误跑起来不会报，
+    只会安静地给出错误结论，比启动失败更难发现。
+    """
     errors: list[str] = []
     active = _safe_get(cfg, "provider.active")
     if active not in ("mijia_cloud", "home_assistant"):
@@ -156,6 +202,16 @@ def validate(cfg: dict) -> list[str]:
             f"provider.home_assistant.aggregation 必须是 "
             f"{AGGREGATION_ALL} 或 {AGGREGATION_ANY}，当前为 {agg!r}"
         )
+    return errors
+
+
+def validate_advisory(cfg: dict) -> list[str]:
+    """能启动但功能不完整的问题：只记日志，不阻塞启动。
+
+    首次部署时 Bark key 还没填是常态，不能因此拒绝启动——
+    否则用户连 Web 后台都进不去。
+    """
+    problems: list[str] = []
     if _safe_get(cfg, "notify.bark.enabled"):
         # 格式校验与 Web 保存、启动日志共用同一套规则，避免三处各写一份正则后漂移。
         # 函数内导入：bark.py 依赖 models，顶层导入会把配置层和通知层绑死。
@@ -163,11 +219,11 @@ def validate(cfg: dict) -> list[str]:
 
         problem = validate_bark_key(str(_safe_get(cfg, "notify.bark.key", "") or ""))
         if problem:
-            errors.append(problem)
+            problems.append(problem)
     c_threshold = _safe_get(cfg, "notify.consumable.threshold", 20)
     if not isinstance(c_threshold, int) or not 1 <= c_threshold <= 100:
-        errors.append("notify.consumable.threshold 必须是 1~100 的整数（剩余百分比）")
-    return errors
+        problems.append("notify.consumable.threshold 必须是 1~100 的整数（剩余百分比）")
+    return problems
 
 
 def _safe_get(cfg: dict, path: str, default: Any = None) -> Any:

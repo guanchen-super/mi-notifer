@@ -558,7 +558,8 @@ _c5 = __import__("sqlite3").connect(_db5)
 _c5.execute("INSERT INTO device_state(provider,did,state,consecutive_offline,updated_at) "
             "VALUES('__profile__','旧设备','offline',9,'2000-01-01T00:00:00')")
 _c5.execute("INSERT INTO device_state(provider,did,state,consecutive_offline,updated_at) "
-            "VALUES('__profile__','活跃设备','offline',1,'2026-12-18T13:00:00')")
+            "VALUES('__profile__','活跃设备','offline',1,?)",
+            (datetime.now().isoformat(timespec="seconds"),))
 _c5.commit()
 _s5.prune()
 check("prune 清理过期设备状态",
