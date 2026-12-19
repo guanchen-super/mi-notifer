@@ -1,0 +1,39 @@
+name: release
+
+# 打 tag（v1.0.0 之类）时构建并推送镜像。
+# 需要的仓库 Secrets：
+#   IMAGE_REPO      完整仓库地址，如 ghcr.io/yourname/mi-notifier
+#   REGISTRY_USER   仓库用户名
+#   REGISTRY_TOKEN  仓库密码 / Personal Access Token
+# 没有配置这些 secrets 时，工作流会在登录一步失败——不影响主分支的 CI。
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login
+        env:
+          IMAGE_REPO: ${{ secrets.IMAGE_REPO }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -eu
+          REGISTRY="${IMAGE_REPO%%/*}"
+          echo "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
+
+      - name: Build and push
+        env:
+          IMAGE_REPO: ${{ secrets.IMAGE_REPO }}
+        run: |
+          set -eu
+          TAG="${GITHUB_REF_NAME}"
+          docker build -t "$IMAGE_REPO:$TAG" -t "$IMAGE_REPO:latest" .
+          docker push "$IMAGE_REPO:$TAG"
+          docker push "$IMAGE_REPO:latest"

@@ -3,9 +3,19 @@
 定时检测米家账号下所有设备的在线状态（与米家 App 显示一致），生成报告，并在设备离线时通过 Bark 推送。以 Docker 容器方式运行，支持**双数据源一键切换**和**带密码登录的 Web 管理后台**：
 
 - `mijia_cloud`：社区米家云 API（mijiaAPI），扫码登录，覆盖 Wi-Fi 设备、网关子设备、第三方接入设备。开箱即用。
-- `home_assistant`：Home Assistant REST API。等你后续在 NAS 上部署 HA 并接入米家集成后，改一个环境变量即可切换。
+- `home_assistant`：Home Assistant REST API。需要自备 HA 并接入米家集成；**该通道未在真实 HA 上实测**（见下方免责声明）。
 
 Web 后台提供：设备配置（忽略/别名/阈值/静音，分组取自云端房间）、数据源切换、扫码登录（二维码+状态+token 有效期+一键刷新）、Bark 与检测参数配置、全局报告与历史趋势、手动触发检测。访问地址 `http://<NAS IP>:8080/`（端口以 `docker-compose.yml` 里 `ports` 的左侧为准，容器内始终监听 80）。
+
+## ⚠️ 免责声明（请先读完）
+
+**这不是官方工具。** 本项目与小米、米家、Home Assistant 均无关联，也未获其授权或背书。
+
+- **账号风险**：默认数据源通过社区库 `mijiaAPI` 访问米家云的非公开接口，绕过了官方开放平台的限制。这可能违反《小米用户服务协议》，存在账号被限流、限制登录或封禁的风险。**建议使用一个独立的米家小号**，不要用主账号。
+- **凭证风险**：运行后会在数据卷里保存米家账号 token（`auth/mijia.json`）、Bark key、HA 令牌。这些凭证泄露等于设备可被他人控制。**不要把 Web 端口直接暴露到公网**（本项目没有 HTTPS，也没有 WAF）；需要远程访问请走 VPN 或带鉴权的反向代理。
+- **功能未验证**：`home_assistant` 数据源与 HA 通知通道**只在本地按官方 REST 文档实现，没有在真实 HA 环境实测过**，字段与行为可能有偏差。切换前务必用「数据源 → 测试连接」确认。
+- **无担保**：软件按"现状"提供，不承诺可用性、准确性或持续维护。漏报、误报、数据丢失、账号受限等后果由使用者自行承担。
+- **许可范围**：[MIT 许可证](LICENSE) 只授予代码的使用许可，不代表对第三方接口、账号或服务条款的任何授权。请勿用于商业转售。
 
 ## 为什么这样设计
 
@@ -21,6 +31,28 @@ Web 后台提供：设备配置（忽略/别名/阈值/静音，分组取自云�
 为抑制误报与噪音，实现了：连续 N 次离线才告警、恢复通知、**离线比例超阈值判定为云端故障并抑制逐台告警**、低频心跳证明服务存活。
 
 ## 快速开始
+
+### 安装方式
+
+**A. 用预构建镜像（推荐）**
+
+```bash
+# 把 docker-compose.yml 里的 image 改成发布地址，例如：
+#   image: ghcr.io/<owner>/mi-notifier:latest
+docker compose up -d
+```
+
+**B. 本地构建**
+
+```bash
+docker build -t mi-notifier:latest .
+docker compose up -d
+```
+
+自己发布镜像：`IMAGE_REPO=ghcr.io/<owner>/mi-notifier TAG=v1.0.0 sh dist/publish-image.sh`。
+打 `v*` tag 时 `.gitea/workflows/release.yml` 也会自动构建并推送（需要配置 3 个 secrets，见该文件头注释）。
+
+遇到问题先跑 `python -m src.main --doctor`，或看 [docs/faq.md](docs/faq.md)。
 
 ```bash
 # 1. 准备配置（docker-compose.yml 里的卷与 env_file 用的是 NAS 绝对路径，
@@ -209,6 +241,8 @@ Web 端另有 30 秒服务端节流：前端只禁用按钮，挡不住脚本或
 python -m src.main --validate        # 只校验配置
 python -m src.main --check           # 试跑一次，打印报告与脱敏配置，不推送
 python -m src.main --dump-devices    # 打印数据源返回的原始设备字段（token/uid/mac 已脱敏）
+python -m src.main --doctor          # 自检：配置/权限/数据库/端口/凭证
+python -m src.main --doctor --online # 额外真实拉取一次（会请求米家云）
 python -m src.main --once            # 执行一次，打印报告，不推送
 python -m src.main --login           # 米家云扫码登录（终端打印二维码，不依赖 Web）
 python -m src.main --no-web          # 只跑检测调度器，不启动 Web
@@ -263,6 +297,8 @@ src/
 config/config.example.yaml
 data/                     运行时数据（token、报告、DB），已挂载持久化
 docs/runbook.md           运维手册：备份恢复 / 换 token / 回滚 / 故障速查
+docs/faq.md               常见问题：封号风险 / token / Bark / 端口 / 分组 / HA
+docs/showcase.md          发布用物料清单（截图与文案模板）
 dist/backup-on-nas.sh     备份与恢复脚本
 tests/selftest.py         核心检测逻辑自检
 tests/test_web.py         档案匹配 / 跨源沿用 / Web 鉴权自检

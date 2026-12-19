@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -50,6 +51,153 @@ def _mask_device(raw: dict) -> dict:
         else:
             masked[key] = value
     return masked
+
+
+def doctor(ctx: AppContext, cfg: dict, config_path: Optional[str],
+           online: bool = False) -> int:
+    """部署自检：不写库、不推送，只把常见问题摆出来。
+
+    面向"装完之后打不开 / 收不到通知"的场景：逐项给出 ✓ / ! / ✗ 与处理建议，
+    避免每次都去翻容器日志。
+    """
+    import socket
+    import sqlite3
+
+    from . import config as cfgmod
+    from .notifiers.bark import validate_bark_key
+
+    ok = True
+
+    def say(symbol: str, text: str) -> None:
+        print(f"{symbol} {text}")
+
+    def fail(text: str) -> None:
+        nonlocal ok
+        ok = False
+        say("✗", text)
+
+    # 1. 配置文件：先确认改的是不是同一个文件
+    try:
+        path = cfgmod.resolve_config_path(config_path)
+        stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        say("✓", f"配置文件：{path}（修改于 {stamp}）")
+        if path.name == "config.example.yaml":
+            say("!", "正在使用示例配置，改动不会保存；建议创建 config.yaml")
+    except Exception as exc:
+        fail(f"配置文件：{exc}")
+
+    # 2. 配置校验
+    snap = ctx.runtime.snapshot()
+    fatal = cfgmod.validate_fatal(snap)
+    advisory = cfgmod.validate_advisory(snap)
+    for err in fatal:
+        fail(f"配置错误：{err}")
+    for err in advisory:
+        say("!", f"配置提示：{err}")
+    if not fatal:
+        say("✓", "配置校验：通过")
+
+    # 3. 数据目录可写
+    report_cfg = snap.get("report") or {}
+    db_path = Path(str(report_cfg.get("db_path") or "/data/mi-notifier.db"))
+    try:
+        probe = db_path.parent / ".doctor-probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        say("✓", f"数据目录：{db_path.parent} 可写")
+    except Exception as exc:
+        fail(f"数据目录不可写：{db_path.parent}（{exc}）；容器内需 UID 1000 可写")
+
+    # 4. 数据库完整性
+    if db_path.exists():
+        try:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                status = conn.execute("PRAGMA quick_check").fetchone()[0]
+                events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            finally:
+                conn.close()
+            if status == "ok":
+                say("✓", f"数据库：{db_path.name}（quick_check ok，事件 {events} 条）")
+            else:
+                fail(f"数据库校验失败：{status}")
+        except Exception as exc:
+            fail(f"数据库不可读：{exc}")
+    else:
+        say("!", f"数据库尚未创建：{db_path}（首次检测后生成）")
+
+    # 5. 米家认证
+    active = str((snap.get("provider") or {}).get("active") or "")
+    info = ctx.login_service.token_info()
+    auth_file = Path(str(((snap.get("provider") or {}).get("mijia_cloud") or {})
+                         .get("auth_file") or "/data/auth/mijia.json"))
+    if info.get("has_token"):
+        days = info.get("days_left")
+        say("✓", f"米家认证：已保存（剩余 {days} 天）" if days is not None else "米家认证：已保存")
+        if days is not None and days <= 7:
+            say("!", "token 即将过期，到「扫码登录」重新扫码")
+        if os.name != "nt" and auth_file.exists():
+            mode = auth_file.stat().st_mode & 0o777
+            if mode & 0o077:
+                say("!", f"认证文件权限过宽：{oct(mode)}，建议 chmod 600")
+    elif active == "mijia_cloud":
+        fail(f"米家认证：{info.get('error') or '尚未登录'}，请到「扫码登录」扫码")
+    else:
+        say("!", "米家认证：尚未登录（当前数据源是 HA，可忽略）")
+
+    # 6. Bark
+    bark = (snap.get("notify") or {}).get("bark") or {}
+    if bark.get("enabled"):
+        problem = validate_bark_key(str(bark.get("key") or ""))
+        if problem:
+            fail(f"Bark：{problem}")
+        else:
+            say("✓", "Bark：key 格式正确（发送测试通知可确认送达）")
+    else:
+        say("!", "Bark：未启用，不会推送任何通知")
+
+    # 7. HA：明确标注未实测
+    ha = (snap.get("provider") or {}).get("home_assistant") or {}
+    if active == "home_assistant":
+        if not str(ha.get("url") or "").strip() or not str(ha.get("token") or "").strip():
+            fail("HA 数据源：地址或令牌为空")
+        else:
+            say("!", "HA 数据源：已配置（该通道未在真实 HA 上实测，先点「测试连接」）")
+    ha_notify = (snap.get("notify") or {}).get("home_assistant") or {}
+    if ha_notify.get("enabled"):
+        say("!", "HA 通知：已启用（未在真实 HA 上实测）")
+
+    # 8. 端口
+    port = _default_web_port()
+    sock = socket.socket()
+    try:
+        sock.bind(("0.0.0.0", port))
+        say("✓", f"Web 端口：{port} 可绑定")
+    except OSError as exc:
+        say("!", f"Web 端口 {port} 无法绑定：{exc}（非 root 绑 80 依赖 compose 的 sysctls）")
+    finally:
+        sock.close()
+
+    # 9. 真实拉取（可选）
+    if online:
+        from .providers import build_provider
+
+        try:
+            result = build_provider(snap).fetch()
+        except Exception as exc:
+            fail(f"数据源连接：{type(exc).__name__}: {exc}")
+        else:
+            if not result.ok:
+                fail(f"数据源连接：{result.error}")
+            else:
+                rooms = sum(1 for d in result.devices if str(d.room or "").strip())
+                say("✓", f"数据源连接：{result.total} 台设备，{rooms} 台有房间归属")
+                if result.total and not rooms:
+                    say("!", "房间接口没有返回 did 映射，分组会退回档案里的值")
+
+    print()
+    print("自检通过。" if ok else "发现问题，按上面的 ✗ 处理；更多见 docs/faq.md")
+    return 0 if ok else 1
 
 
 def setup_logging(level: str) -> None:
@@ -141,6 +289,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--check", action="store_true", help="检测一次并打印报告与脱敏配置")
     parser.add_argument("--dump-devices", action="store_true",
                         help="打印数据源返回的原始设备字段（敏感值已脱敏）")
+    parser.add_argument("--doctor", action="store_true",
+                        help="自检：配置/权限/数据库/端口/凭证，把常见问题一次指出来")
+    parser.add_argument("--online", action="store_true",
+                        help="配合 --doctor：额外发起一次真实拉取（会请求米家云）")
     parser.add_argument("--login", action="store_true", help="米家云扫码登录（命令行）")
     parser.add_argument("--validate", action="store_true", help="仅校验配置")
     parser.add_argument("--no-web", action="store_true", help="不启动 Web 后台")
@@ -191,6 +343,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 2
         print("配置校验通过" + (f"（{len(advisory)} 条提示，不影响启动）" if advisory else ""))
         return 0
+
+    if args.doctor:
+        # 放在致命配置检查之前：自检要把所有问题一次列全，而不是第一项就退出
+        return doctor(ctx, cfg, args.config, args.online)
 
     # 致命配置错误拒绝启动：带着错误参数跑，告警结论就是错的。
     # Bark/耗材这类"能启动但功能不完整"的问题只记日志——首次部署 key 还没填
