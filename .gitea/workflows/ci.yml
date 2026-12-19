@@ -24,9 +24,10 @@ jobs:
       - name: 检查 Python
         run: python3 --version
       - name: 安装依赖
+        env:
+          PIP_BREAK_SYSTEM_PACKAGES: "1"
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt pytest ruff
+          python3 -m pip install --no-cache-dir -r requirements.txt pytest ruff
       - name: 静态检查
         run: ruff check src
       - name: 回归测试
