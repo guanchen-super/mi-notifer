@@ -4,7 +4,7 @@ services:
     container_name: mi-notifier
     restart: unless-stopped
     ports:
-      - "8080:80"
+      - "18080:80"
     volumes:
       - /share/Container/mi-notifier:/data
       # 配置文件：直接编辑宿主机上的 config/config.yaml，改完执行
