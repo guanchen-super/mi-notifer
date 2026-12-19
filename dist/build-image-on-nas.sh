@@ -37,8 +37,10 @@ ensure_base_image() {
     echo "本地已有 $BASE，跳过拉取"
     return 0
   fi
+  # 仓库名可能带镜像站前缀（docker.1ms.run/library/python），
+  # 只认 ^python: 会漏掉它，导致"明明有镜像还重新拉 100MB"。
   found="$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
-    | grep -E '^python:3\.12(\.[0-9]+)?-slim(-bookworm)?$' | head -1 || true)"
+    | grep -E '(^|/)python:3\.12(\.[0-9]+)?-slim(-bookworm)?$' | head -1 || true)"
   if [ -n "$found" ]; then
     echo "复用本地镜像 $found → $BASE（发行版以本地副本为准，不重新拉取）"
     docker tag "$found" "$BASE"
