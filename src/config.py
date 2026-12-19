@@ -200,7 +200,7 @@ def validate_fatal(cfg: dict) -> list[str]:
     agg = _safe_get(cfg, "provider.home_assistant.aggregation", AGGREGATION_ALL)
     if not valid_aggregation(agg):
         errors.append(
-            f"provider.home_assistant.aggregation 必须是 "
+            "provider.home_assistant.aggregation 必须是 "
             f"{AGGREGATION_ALL} 或 {AGGREGATION_ANY}，当前为 {agg!r}"
         )
     return errors

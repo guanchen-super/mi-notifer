@@ -69,7 +69,7 @@ class Reporter:
         """返回报告 Markdown 文本。write_files=False 时只生成内存文本（dry_run 预览用）"""
         lines: list[str] = []
         ts = result.checked_at.strftime("%Y-%m-%d %H:%M:%S")
-        lines.append(f"# 米家设备在线检测报告")
+        lines.append("# 米家设备在线检测报告")
         lines.append("")
         lines.append(f"- 检测时间：{ts}")
         lines.append(f"- 数据源：{result.provider}")
