@@ -21,10 +21,10 @@ from typing import Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
 
 from . import config as cfgmod
 from .app_context import AppContext
+from .schedule import build_check_trigger, schedule_summary
 
 log = logging.getLogger("mi-notifier")
 
@@ -35,80 +35,6 @@ def setup_logging(level: str) -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-
-
-def build_check_trigger(det: dict) -> tuple:
-    """按配置构造检测触发器，返回 (trigger, 人类可读的描述)。
-
-    interval_minutes > 0 时按固定间隔跑，否则用 cron；两者都写时以间隔为准，
-    并打日志说明——否则"改了 cron 没反应"会被当成 bug 查半天。
-    """
-    tz = det.get("timezone", "Asia/Shanghai")
-    try:
-        interval = int(det.get("interval_minutes") or 0)
-    except (TypeError, ValueError):
-        interval = 0
-    cron = det.get("cron", "*/5 * * * *")
-    if interval > 0:
-        if cron:
-            log.info("检测周期使用 interval_minutes=%d，忽略 cron=%r", interval, cron)
-        return IntervalTrigger(minutes=interval, timezone=tz), f"interval_minutes={interval}"
-    try:
-        return CronTrigger.from_crontab(cron, timezone=tz), f"cron {cron}"
-    except ValueError as exc:
-        log.error("cron 表达式无效：%s（%s），使用默认周期", cron, exc)
-        return (
-            CronTrigger.from_crontab("*/5 * * * *", timezone=tz),
-            "cron */5 * * * *（回退）",
-        )
-
-
-def humanize_period(seconds: Optional[float]) -> str:
-    """把检测周期换算成人话：300 → "每 5 分钟"。
-
-    概览页原来直接显示 "cron */5 * * * *"，不熟 cron 的人读不出来；
-    原始表达式仍保留在卡片第二行，方便对照 config.yaml。
-    """
-    if not seconds or seconds <= 0:
-        return ""
-    total = int(round(seconds))
-    if total % 86400 == 0:
-        days = total // 86400
-        return "每天" if days == 1 else f"每 {days} 天"
-    if total % 3600 == 0:
-        hours = total // 3600
-        return "每小时" if hours == 1 else f"每 {hours} 小时"
-    if total % 60 == 0:
-        minutes = total // 60
-        return "每分钟" if minutes == 1 else f"每 {minutes} 分钟"
-    return f"每 {total} 秒"
-
-
-def schedule_summary(trigger, tz: str, raw: str) -> tuple[Optional[float], str]:
-    """采样接下来几次触发，返回 (周期秒, 展示文案)。
-
-    文案按真实触发间隔算，而不是照抄 cron；周期不固定时（例如只在白天跑）
-    直接显示原始表达式——"每 5 分钟"在夜里不成立，会误导人。
-    """
-    try:
-        from zoneinfo import ZoneInfo
-
-        tzinfo = ZoneInfo(str(tz))
-        fires = []
-        nxt = trigger.get_next_fire_time(None, datetime.now(tzinfo))
-        while nxt is not None and len(fires) < 5:
-            fires.append(nxt)
-            nxt = trigger.get_next_fire_time(nxt, nxt)
-        gaps = [int(round((b - a).total_seconds())) for a, b in zip(fires, fires[1:])]
-    except Exception as exc:
-        log.warning("无法推算检测周期，健康检查将使用默认阈值：%s", exc)
-        return None, raw
-    if not gaps:
-        return None, raw
-    period = gaps[0]
-    if len(set(gaps)) == 1:
-        return period, humanize_period(period) or raw
-    return period, raw
 
 
 def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
@@ -144,6 +70,8 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
             log.exception("耗材检查任务异常：%s", exc)
 
     scheduler = BackgroundScheduler(timezone=tz)
+    # 暴露给 AppContext：Web 改检测周期时用它热替换任务，不必重启容器
+    ctx.scheduler = scheduler
     scheduler.add_job(job, trigger=trigger, id="check", max_instances=1, coalesce=True)
     # 每天凌晨检查一次米家 token 有效期：剩 7 天内尝试免扫码续期，
     # 失败则推一条提醒（同一天只推一次）。米家 token 过期后检测会全线失败。

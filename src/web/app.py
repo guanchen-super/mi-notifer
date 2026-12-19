@@ -774,6 +774,24 @@ def create_app(ctx: AppContext) -> Flask:
                 else:
                     pending.append(("deadman_url", deadman.rstrip("/")))
 
+            # 检测周期：留空 = 清除 Web 覆盖，回到 config.yaml（cron 或 interval）
+            interval_submitted = "check_interval_minutes" in request.form
+            clear_interval = False
+            if interval_submitted:
+                raw_interval = request.form["check_interval_minutes"].strip()
+                if not raw_interval:
+                    clear_interval = True
+                else:
+                    try:
+                        minutes = int(raw_interval)
+                    except ValueError:
+                        errors.append("检测间隔必须是整数分钟")
+                    else:
+                        if not 1 <= minutes <= 1440:
+                            errors.append("检测间隔必须在 1 ~ 1440 分钟之间")
+                        else:
+                            pending.append(("check_interval_minutes", minutes))
+
             def _num(key: str, label: str, cast, lo: float, hi: float) -> None:
                 """数值项校验：坏值直接报错，不再静默存进 settings 表"""
                 if key not in request.form:
@@ -806,9 +824,31 @@ def create_app(ctx: AppContext) -> Flask:
             else:
                 for key, value in pending:
                     ctx.runtime.set(key, value)
-                message = "配置已保存，下一次检测起生效"
+                if interval_submitted:
+                    if clear_interval:
+                        ctx.runtime.clear("check_interval_minutes")
+                    text = ctx.reschedule_check(ctx.runtime.snapshot()["detection"])
+                    where = "已生效" if ctx.scheduler is not None else "重启后生效"
+                    message = f"配置已保存，检测周期：{text}（{where}）"
+                else:
+                    message = "配置已保存，下一次检测起生效"
         cfg = ctx.runtime.snapshot()
-        return render_template("notify.html", user=session.get("user"), cfg=cfg, message=message)
+        # 环境变量优先级高于 config.yaml：把正在覆盖的项摆出来，
+        # 否则"改了配置文件没生效"永远是个谜。
+        env_schedule = {
+            key: os.environ[key]
+            for key in ("CHECK_CRON", "CHECK_INTERVAL_MINUTES")
+            if os.environ.get(key)
+        }
+        return render_template(
+            "notify.html",
+            user=session.get("user"),
+            cfg=cfg,
+            message=message,
+            schedule_text=ctx.schedule_text,
+            schedule_raw=ctx.schedule_raw,
+            env_schedule=env_schedule,
+        )
 
     @app.route("/api/notify/test", methods=["POST"])
     @login_required

@@ -187,3 +187,42 @@ def test_deadman_ping_failure_does_not_break_check(app_ctx, monkeypatch):
     app_ctx.build_provider = lambda: _FakeProvider()
     result, events, _ = app_ctx.run_check(notify=False)
     assert result.ok is True
+
+
+class _FakeScheduler:
+    def __init__(self):
+        self.calls = []
+
+    def reschedule_job(self, job_id, trigger):
+        self.calls.append((job_id, trigger))
+
+
+def test_reschedule_check_updates_state(app_ctx):
+    fake = _FakeScheduler()
+    app_ctx.scheduler = fake
+
+    text = app_ctx.reschedule_check({"interval_minutes": 30, "timezone": "UTC"})
+
+    assert text == "每 30 分钟"
+    assert fake.calls and fake.calls[0][0] == "check"
+    assert app_ctx.expected_period_seconds == 1800
+    assert app_ctx.schedule_text == "每 30 分钟"
+    assert app_ctx.schedule_raw == "interval_minutes=30"
+
+
+def test_notify_page_sets_and_clears_interval(app_ctx):
+    app = create_app(app_ctx)
+    client = app.test_client()
+    with client.session_transaction() as sess:
+        sess["user"] = "u"
+        sess["_csrf_token"] = "t"
+
+    resp = client.post("/notify", headers=CSRF, data={"check_interval_minutes": "30"})
+    assert resp.status_code == 200
+    assert "每 30 分钟" in resp.data.decode("utf-8")
+    assert app_ctx.runtime.get("detection.interval_minutes") == 30
+
+    resp2 = client.post("/notify", headers=CSRF, data={"check_interval_minutes": ""})
+    assert resp2.status_code == 200
+    # 留空 = 清除 Web 覆盖，回到 config.yaml
+    assert app_ctx.storage.get_setting("check_interval_minutes") is None

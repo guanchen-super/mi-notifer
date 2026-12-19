@@ -484,6 +484,11 @@ class Storage:
                 (key, value),
             )
 
+    def delete_setting(self, key: str) -> None:
+        """删除 Web 覆盖值，回到 config.yaml / 环境变量的值"""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM settings WHERE key=?", (key,))
+
     def all_settings(self) -> dict[str, str]:
         with self._connect() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()

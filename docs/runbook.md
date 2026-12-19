@@ -82,6 +82,11 @@ detection:
 
 - 间隔范围 1~1440 分钟；填 0 表示回到 cron。
 - 别把周期调到 1 分钟：米家云有频控，5 分钟是相对安全的频率。
+- 也可以在 Web「通知设置 → 检测周期」里直接改：**保存即生效**（热替换调度任务，不用重启），
+  留空保存 = 清除这里的覆盖，回到 config.yaml。
+- 环境变量 `CHECK_CRON` / `CHECK_INTERVAL_MINUTES` 优先级高于 config.yaml。
+  旧版 `.env.example` 带着 `CHECK_CRON=*/5 * * * *`，会让改配置文件"看起来没生效"；
+  新版部署脚本会自动把它注释掉，Web 页面也会提示"环境变量正在覆盖"。
 - 概览页「检测周期」卡片显示当前生效值；`/healthz` 的 `stale_after_seconds` 也按它推算。
 
 ### 配置优先级（很重要）
@@ -144,6 +149,7 @@ docker compose up -d
 | --- | --- | --- |
 | 日志 `是目录而不是文件` | 还在用"挂单个文件"的旧写法，挂载点被 Docker 建成目录 | 改用目录挂载（compose 已默认），或删掉该目录后重建容器 |
 | 改了 config.yaml 没生效 | 改的项 Web 里也有，被 settings 表覆盖；或没重启 | 见第 3 节优先级；`docker compose restart` |
+| 改了 config.yaml 的周期没变 | `.env` 里还有 `CHECK_CRON`（旧版示例带的），环境变量优先级更高 | 看 Web 页「当前生效」；删掉/注释 `.env` 那行后 `docker compose up -d` |
 | 检测周期改了没变 | 同时填了 cron 和 interval，cron 被忽略；或没重启 | 概览页「检测周期」卡片确认实际生效值 |
 | 页面打不开 | 容器没起来 / 端口映射不同 | `docker ps`；看日志里的"已回退到" |
 | 页面能开但数据不更新 | 调度器卡死 / token 过期 | `/healthz` + 事件历史里的 `provider_error` |

@@ -7,7 +7,7 @@ import logging
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from . import config as cfgmod
 from .detector import Detector
@@ -68,6 +68,8 @@ class AppContext:
         # 人类可读的周期描述（"每 5 分钟"）与原始表达式（"cron */5 * * * *"），概览页展示用
         self.schedule_text: str = ""
         self.schedule_raw: str = ""
+        # 调度器实例由 main.start_scheduler 注入，Web 改周期时热替换任务
+        self.scheduler: Any = None
 
         self.login_service = self._make_login_service()
 
@@ -395,6 +397,27 @@ class AppContext:
             requests.get(target, timeout=5)
         except Exception as exc:
             log.warning("存活信号 ping 失败（%s）：%s", target, exc)
+
+    def reschedule_check(self, det: dict) -> str:
+        """按新的 detection 配置热替换检测任务，返回展示文案。
+
+        Web 保存周期后调用：不用重启容器，/healthz 的陈旧阈值与概览页文案
+        同步更新。调度器尚未启动（--no-web / 测试）时只更新展示值。
+        """
+        from .schedule import build_check_trigger, schedule_summary
+
+        trigger, raw = build_check_trigger(det)
+        period, text = schedule_summary(trigger, det.get("timezone", "Asia/Shanghai"), raw)
+        if self.scheduler is not None:
+            try:
+                self.scheduler.reschedule_job("check", trigger=trigger)
+            except Exception as exc:
+                log.error("热更新检测周期失败（重启后生效）：%s", exc)
+        self.expected_period_seconds = period
+        self.schedule_text = text
+        self.schedule_raw = raw
+        log.info("检测周期已更新：%s（%s）", text, raw)
+        return text
 
     def _build_digest(self, events: list[Event]) -> Event:
         """把同一轮的多条离线事件合成一条摘要"""

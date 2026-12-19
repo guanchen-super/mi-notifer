@@ -53,6 +53,14 @@ if [ ! -f "$ENV_FILE" ]; then
   echo "已从 .env.example 生成 $ENV_FILE"
 fi
 
+# 旧版 .env.example 里带着 CHECK_CRON，而环境变量优先级高于 config.yaml：
+# 留着它，用户改 config/config.yaml 的周期永远"不生效"。升级时注释掉并保留原值。
+if grep -q '^CHECK_CRON=' "$ENV_FILE" 2>/dev/null; then
+  sed -i.bak 's/^CHECK_CRON=/# CHECK_CRON=/' "$ENV_FILE" && rm -f "$ENV_FILE.bak"
+  echo "已注释 $ENV_FILE 中的 CHECK_CRON（它会覆盖 config.yaml 的检测周期）"
+  echo "  周期请改 config/config.yaml，或在 Web「通知设置 → 检测周期」里设置"
+fi
+
 # WEB_SETUP_TOKEN 只能在启动前经环境变量注入：它用于首次设置 Web 密码，
 # 而那时还没有账号，无法通过 Web 页面配置。缺就自动生成一个并写进 .env。
 if ! grep -q '^WEB_SETUP_TOKEN=' "$ENV_FILE" 2>/dev/null; then

@@ -60,6 +60,30 @@
 </div>
 
 <div class="card">
+  <h2>检测周期</h2>
+  <div class="muted" style="margin-bottom:10px">
+    当前生效：<b>{{ schedule_text or '未知' }}</b>
+    {% if schedule_raw and schedule_raw != schedule_text %}
+    <code style="font-size:12px;margin-left:6px">{{ schedule_raw }}</code>
+    {% endif %}
+  </div>
+  {% if env_schedule %}
+  <div class="msg info" style="margin:0 0 10px;line-height:1.7">
+    环境变量正在覆盖配置文件：
+    {% for k, v in env_schedule.items() %}<code>{{ k }}={{ v }}</code>{% if not loop.last %}、{% endif %}{% endfor %}。
+    本页保存的值优先于它；想改用 config.yaml，请把这行从 .env 里删掉。
+  </div>
+  {% endif %}
+  <label>检测间隔（分钟，留空 = 使用 config.yaml 里的 cron / 间隔）</label>
+  <input name="check_interval_minutes" type="number" min="1" max="1440"
+         value="{{ cfg.detection.interval_minutes or '' }}" placeholder="例如 30">
+  <div class="muted" style="margin-top:8px;line-height:1.7">
+    保存后立即生效，不需要重启容器。留空保存会清除这里的覆盖值，回到 config.yaml 的设置。<br>
+    别低于 1 分钟：米家云有频控，建议 5 分钟以上。
+  </div>
+</div>
+
+<div class="card">
   <h2>耗材与电池</h2>
   {% set cons = (cfg.notify.get('consumable') or {}) %}
   <label><input type="checkbox" name="consumable_enabled" {{ 'checked' if cons.get('enabled', true) }} style="width:auto"> 每天检查一次耗材/电池余量</label>

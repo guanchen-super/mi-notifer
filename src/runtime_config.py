@@ -24,6 +24,7 @@ OVERRIDABLE: dict[str, tuple[str, type]] = {
     "cloud_failure_min_devices": ("detection.cloud_failure_min_devices", int),
     "heartbeat_enabled": ("heartbeat.enabled", bool),
     "heartbeat_hours": ("heartbeat.interval_hours", float),
+    "check_interval_minutes": ("detection.interval_minutes", int),
     "consumable_enabled": ("notify.consumable.enabled", bool),
     "consumable_threshold": ("notify.consumable.threshold", int),
     "ha_url": ("provider.home_assistant.url", str),
@@ -104,6 +105,12 @@ class RuntimeConfig:
         if key not in OVERRIDABLE:
             raise KeyError(f"不可覆盖的设置项：{key}")
         self.storage.set_setting(key, json.dumps(value, ensure_ascii=False))
+
+    def clear(self, key: str) -> None:
+        """删除 Web 覆盖值，让该项回到 config.yaml / 环境变量"""
+        if key not in OVERRIDABLE:
+            raise KeyError(f"不可覆盖的设置项：{key}")
+        self.storage.delete_setting(key)
 
     def active_provider(self) -> str:
         return str(self.get("provider.active", "mijia_cloud"))

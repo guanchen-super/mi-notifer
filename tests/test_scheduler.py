@@ -4,7 +4,7 @@ from __future__ import annotations
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from src.main import build_check_trigger, humanize_period, schedule_summary
+from src.schedule import build_check_trigger, humanize_period, schedule_summary
 
 
 def test_interval_takes_precedence_over_cron():
