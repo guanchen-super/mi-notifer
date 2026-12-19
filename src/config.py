@@ -42,6 +42,7 @@ ENV_MAP: dict[str, tuple[str, type]] = {
     "HA_NOTIFY_ENABLED": ("notify.home_assistant.enabled", bool),
     "HA_NOTIFY_SERVICE": ("notify.home_assistant.service", str),
     "DEADMAN_URL": ("notify.deadman.url", str),
+    "SHOW_LAN_IP": ("ui.show_lan_ip", bool),
     "CONSUMABLE_ENABLED": ("notify.consumable.enabled", bool),
     "CONSUMABLE_THRESHOLD": ("notify.consumable.threshold", int),
     "LOG_LEVEL": ("log_level", str),

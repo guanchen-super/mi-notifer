@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -27,6 +28,28 @@ from .app_context import AppContext
 from .schedule import build_check_trigger, schedule_summary
 
 log = logging.getLogger("mi-notifier")
+
+
+# 打印原始字段前必须脱敏：token 能直接控制设备，uid/mac/位置属于隐私。
+_SENSITIVE_KEYS = {
+    "token", "passtoken", "uid", "mac", "localip", "bssid", "ssid",
+    "longitude", "latitude",
+}
+
+
+def _mask_device(raw: dict) -> dict:
+    """复制一份设备原始字段并脱敏，用于 --dump-devices 排查。"""
+    if not isinstance(raw, dict):
+        return {}
+    masked: dict = {}
+    for key, value in raw.items():
+        if str(key).lower() in _SENSITIVE_KEYS and value:
+            masked[key] = "***"
+        elif isinstance(value, dict):
+            masked[key] = _mask_device(value)
+        else:
+            masked[key] = value
+    return masked
 
 
 def setup_logging(level: str) -> None:
@@ -116,6 +139,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--config", help="配置文件路径")
     parser.add_argument("--once", action="store_true", help="立即检测一次（不推送、不推进状态）")
     parser.add_argument("--check", action="store_true", help="检测一次并打印报告与脱敏配置")
+    parser.add_argument("--dump-devices", action="store_true",
+                        help="打印数据源返回的原始设备字段（敏感值已脱敏）")
     parser.add_argument("--login", action="store_true", help="米家云扫码登录（命令行）")
     parser.add_argument("--validate", action="store_true", help="仅校验配置")
     parser.add_argument("--no-web", action="store_true", help="不启动 Web 后台")
@@ -198,10 +223,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"登录失败：{type(exc).__name__}: {exc}")
             return 1
 
+    if args.dump_devices:
+        from .providers import build_provider
+
+        try:
+            result = build_provider(ctx.runtime.snapshot()).fetch()
+        except Exception as exc:
+            print(f"拉取失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        if not result.ok:
+            print(f"拉取失败：{result.error}", file=sys.stderr)
+            return 1
+        print(json.dumps([_mask_device(d.raw) for d in result.devices],
+                         ensure_ascii=False, indent=2))
+        print(f"\n共 {result.total} 台设备；token/uid/mac 等敏感字段已脱敏")
+        return 0
+
     if args.once or args.check:
         if args.check:
-            import json
-
             print("=== 当前配置（已脱敏）===")
             print(json.dumps(ctx.settings_view(), ensure_ascii=False, indent=2))
             print("=== 检测结果 ===")

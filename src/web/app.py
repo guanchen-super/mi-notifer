@@ -369,6 +369,10 @@ def create_app(ctx: AppContext) -> Flask:
             active=active,
             tab=tab,
             error=fetch_error,
+            # 有房间信息时分组只读（以云端为准），没有时沿用档案分组
+            rooms_available=any(str(getattr(d, "room", "") or "").strip()
+                                for d in devices_copy),
+            show_lan_ip=bool(ctx.runtime.get("ui.show_lan_ip", False)),
         )
 
     @app.route("/api/profile/save", methods=["POST"])
@@ -376,7 +380,6 @@ def create_app(ctx: AppContext) -> Flask:
     def api_profile_save():
         raw_key = request.form.get("key", "").strip()
         display = request.form.get("display_name", "").strip()
-        group = request.form.get("group", "").strip()
         ignored = request.form.get("ignored") == "on"
         muted = request.form.get("muted") == "on"
         threshold_raw = request.form.get("offline_threshold", "").strip()
@@ -395,6 +398,13 @@ def create_app(ctx: AppContext) -> Flask:
         key = canonical_name(raw_key)
         if not key:
             return jsonify({"ok": False, "message": "设备标识不能为空或全为符号"}), 400
+        existing_profile = {p.canonical_key: p for p in ctx.storage.all_profiles()}.get(key)
+        # 分组由云端房间决定，弹窗不再提交它：没传就保留原值，
+        # 否则每次改别名都会把同步来的分组清空。
+        if "group" in request.form:
+            group = request.form["group"].strip()
+        else:
+            group = existing_profile.group if existing_profile else ""
         # 临时静音：留空 = 保持原值（否则每次保存档案都会把维护窗口清掉），
         # 0 = 取消，正数 = 从现在起多少分钟。
         mute_raw = request.form.get("mute_minutes", "").strip()
@@ -410,8 +420,7 @@ def create_app(ctx: AppContext) -> Flask:
                 muted_until = (datetime.now() + timedelta(minutes=minutes)).isoformat(
                     timespec="seconds")
         else:
-            existing = {p.canonical_key: p for p in ctx.storage.all_profiles()}.get(key)
-            muted_until = existing.muted_until if existing else None
+            muted_until = existing_profile.muted_until if existing_profile else None
         ctx.storage.save_profile(key, display or raw_name or raw_key or key,
                                  group, ignored, threshold, muted, raw_name, muted_until)
         return jsonify({"ok": True, "message": "档案已保存"})
@@ -731,6 +740,7 @@ def create_app(ctx: AppContext) -> Flask:
             pending.append(("heartbeat_enabled", request.form.get("heartbeat_enabled") == "on"))
             pending.append(("consumable_enabled", request.form.get("consumable_enabled") == "on"))
             pending.append(("ha_notify_enabled", request.form.get("ha_notify_enabled") == "on"))
+            pending.append(("show_lan_ip", request.form.get("show_lan_ip") == "on"))
             pending.append(("suppress_gateway_children",
                             request.form.get("suppress_gateway_children") == "on"))
             # 服务地址要校验协议头，并统一去掉末尾斜杠（拼接 key 时会多出 //）

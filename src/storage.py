@@ -442,6 +442,23 @@ class Storage:
             )
             return int(cur.rowcount or 0)
 
+    def set_profile_groups(self, groups: dict[str, str]) -> int:
+        """按云端房间同步档案分组（只改 group_name）。
+
+        每次检测/打开设备页都会调用，但只在值真的变化时才写，避免无意义的
+        WAL 写入。分组是只读镜像：手改会在下一轮被云端值覆盖。
+        """
+        if not groups:
+            return 0
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            cur = conn.executemany(
+                "UPDATE device_profiles SET group_name=?, updated_at=? "
+                "WHERE canonical_key=?",
+                [(group, now, key) for key, group in groups.items()],
+            )
+            return int(cur.rowcount or 0)
+
     def delete_profile(self, key: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM device_profiles WHERE canonical_key=?", (key,))

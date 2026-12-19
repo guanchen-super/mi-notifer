@@ -13,6 +13,24 @@ from .storage import Storage
 log = logging.getLogger(__name__)
 
 
+def _fw_version(device) -> str:
+    """固件版本：米家放在 extra.fw_version，个别版本放在顶层。"""
+    extra = device.raw.get("extra")
+    if isinstance(extra, dict):
+        value = extra.get("fw_version") or extra.get("fwVersion")
+        if value:
+            return str(value)
+    value = device.raw.get("fw_version")
+    return str(value) if value else ""
+
+
+def _rssi(device) -> str:
+    value = device.raw.get("rssi")
+    if value is None or value == "":
+        return ""
+    return f"{value} dBm"
+
+
 class Reporter:
     def __init__(self, cfg: dict, storage: Storage):
         rep = cfg.get("report", {})
@@ -71,16 +89,37 @@ class Reporter:
         lines.append("## 离线设备")
         suppressed = result.raw.get("suppressed_children") or {}
         if result.offline_devices:
+            by_did = {d.did: d for d in result.devices}
+            # 固件/信号不是所有数据源都有：有值才加列，避免整张表出现一堆"-"
+            has_fw = any(_fw_version(d) for d in result.offline_devices)
+            has_rssi = any(_rssi(d) for d in result.offline_devices)
+            header = ["设备", "分组", "型号", "DID", "归属网关"]
+            if has_fw:
+                header.append("固件")
+            if has_rssi:
+                header.append("信号")
             lines.append("")
-            lines.append("| 设备 | 分组 | 型号 | DID | 归属网关 |")
-            lines.append("| --- | --- | --- | --- | --- |")
+            lines.append("| " + " | ".join(header) + " |")
+            lines.append("| " + " | ".join("---" for _ in header) + " |")
             for d in result.offline_devices:
                 display = d.raw.get("display_name") or d.name
                 group = d.raw.get("group") or "-"
                 mark = "（网关离线）" if display in suppressed else ""
-                lines.append(
-                    f"| {display}{mark} | {group} | {d.model or '-'} | `{d.did}` | {d.parent_did or '-'} |"
-                )
+                # 归属网关优先显示网关的设备名，其次型号，最后才是 did
+                owner = "-"
+                parent = by_did.get(d.parent_did) if d.parent_did else None
+                if parent is not None:
+                    owner = str(parent.raw.get("display_name") or parent.name)
+                elif d.raw.get("parent_model"):
+                    owner = str(d.raw["parent_model"])
+                elif d.parent_did:
+                    owner = d.parent_did
+                cells = [display + mark, group, d.model or "-", f"`{d.did}`", owner]
+                if has_fw:
+                    cells.append(_fw_version(d) or "-")
+                if has_rssi:
+                    cells.append(_rssi(d) or "-")
+                lines.append("| " + " | ".join(cells) + " |")
             if suppressed:
                 # 网关离线时其下子设备必然一起离线，这些已被合并进网关的告警里，
                 # 报告里要说明，否则看起来像是"检测到了却没推送"。

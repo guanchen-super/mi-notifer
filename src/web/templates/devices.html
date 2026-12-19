@@ -58,10 +58,17 @@
     </h2>
   </div>
   <div class="muted" style="margin-bottom:6px">列表来自最近一次检测结果；点「立即刷新」才会请求数据源。「一键关联」会为待关联设备按名称建档案并关联。</div>
+  <div class="msg info" style="margin:10px 0 0">
+    {% if rooms_available %}
+    分组取自云端房间（米家「房间管理」），随每次检测刷新，页面上不能修改。
+    {% else %}
+    当前数据源没有返回房间信息，分组沿用设备档案里的值。
+    {% endif %}
+  </div>
   <div id="link-msg"></div>
 
   <div class="sel-bar">
-    <span class="muted">勾选后可批量设置分组、阈值、忽略、静音与临时静音（只改你填写的项）</span>
+    <span class="muted">勾选后可批量设置阈值、忽略、静音与临时静音（只改你填写的项）</span>
     <span class="row" style="gap:10px;align-items:center">
       <span class="muted" id="sel-count">未选择</span>
       <button type="button" class="btn sm" id="batch-btn" disabled>批量配置</button>
@@ -72,7 +79,7 @@
   <table>
     <tr>
       <th style="width:36px"><input type="checkbox" id="sel-all" aria-label="全选"></th>
-      <th>设备</th><th>分组</th><th>型号</th><th>状态</th><th>匹配</th><th>操作</th>
+      <th>设备</th><th>分组</th><th>型号</th>{% if show_lan_ip %}<th>IP</th>{% endif %}<th>状态</th><th>匹配</th><th>操作</th>
     </tr>
     {% for d in devices %}
     {% set m = match_report|selectattr('did','equalto',d.did)|first %}
@@ -87,7 +94,19 @@
       </td>
       <td>{{ name }}</td>
       <td>{{ d.raw.get('group') or '-' }}</td>
-      <td>{{ d.model or '-' }}</td>
+      <td>
+        {# 固件/信号只在数据源真的返回时才作为悬停提示，不占列宽 #}
+        {% set extra = d.raw.get('extra') if d.raw.get('extra') is mapping else {} %}
+        {% set fw = (extra.get('fw_version') if extra else '') or d.raw.get('fw_version') or '' %}
+        {% set rssi = d.raw.get('rssi') %}
+        {% set tips = [] %}
+        {% if fw %}{% set _ = tips.append('固件 ' ~ fw) %}{% endif %}
+        {% if rssi is not none %}{% set _ = tips.append('信号 ' ~ rssi ~ ' dBm') %}{% endif %}
+        <span {% if tips %}title="{{ tips|join(' · ') }}"{% endif %}>{{ d.model or '-' }}</span>
+      </td>
+      {% if show_lan_ip %}
+      <td class="muted">{{ d.raw.get('localip') or d.raw.get('local_ip') or '' }}</td>
+      {% endif %}
       <td>
         {% if d.state.value=='online' %}<span class="tag t-online">在线</span>
         {% elif d.state.value=='offline' %}<span class="tag t-offline">离线</span>
@@ -169,10 +188,6 @@
           <input name="display_name" id="f-display">
         </div>
         <div>
-          <label>分组</label>
-          <input name="group" id="f-group" placeholder="例如：客厅">
-        </div>
-        <div>
           <label>单设备离线阈值（留空用全局）</label>
           <input name="offline_threshold" id="f-threshold" type="number" min="1">
         </div>
@@ -215,11 +230,6 @@
     <div class="muted" style="font-size:13px">
       将对 <b id="batch-count">0 台设备</b> 生效。只修改你填写的项，留空或「不修改」的字段保持原值；
       批量操作没有撤销，请确认选择范围。
-    </div>
-    <label>分组</label>
-    <div class="tri">
-      <input id="b-group" placeholder="留空不修改" style="max-width:200px">
-      <label style="margin:0;font-size:13px"><input type="checkbox" id="b-group-clear"> 清空分组</label>
     </div>
     <label>单设备离线阈值</label>
     <div class="tri">
@@ -300,7 +310,6 @@ function fillProfile(key, did, name, opts) {
   $('key-block').style.display = newFromDevice ? 'none' : '';
   $('key-hint').textContent = key ? '标识不可改：改名会新建档案，旧档案仍然存在。' : '';
   $('f-display').value = p.display_name || name || '';
-  $('f-group').value = p.group || '';
   $('f-threshold').value = (p.offline_threshold === null || p.offline_threshold === undefined)
     ? '' : p.offline_threshold;
   $('f-raw').value = p.raw_name || name || '';
@@ -405,10 +414,9 @@ if (selAll) {
 }
 
 function syncBatchInputs() {
-  $('b-group').disabled = $('b-group-clear').checked;
   $('b-threshold').disabled = $('b-threshold-clear').checked;
 }
-['b-group-clear', 'b-threshold-clear'].forEach(function(id) {
+['b-threshold-clear'].forEach(function(id) {
   $(id).addEventListener('change', syncBatchInputs);
 });
 
@@ -417,7 +425,6 @@ function openBatch() {
   if (!batchKeys.length) return;
   const picked = boxes.filter(function(b) { return b.checked; }).length;
   $('batch-count').textContent = picked + ' 台设备（' + batchKeys.length + ' 个档案）';
-  $('b-group').value = ''; $('b-group-clear').checked = false;
   $('b-threshold').value = ''; $('b-threshold-clear').checked = false;
   $('b-ignored').value = 'keep';
   $('b-muted').value = 'keep';
@@ -434,9 +441,6 @@ $('b-save').addEventListener('click', function() {
       && !confirm('忽略后这些设备不再参与检测，确定继续？')) return;
   const d = new FormData();
   batchKeys.forEach(function(k) { d.append('key', k); });
-  const group = $('b-group').value.trim();
-  if (group) d.append('group', group);
-  if ($('b-group-clear').checked) d.append('group_clear', 'on');
   const threshold = $('b-threshold').value.trim();
   if (threshold) d.append('offline_threshold', threshold);
   if ($('b-threshold-clear').checked) d.append('threshold_clear', 'on');

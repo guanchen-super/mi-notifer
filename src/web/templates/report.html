@@ -113,7 +113,8 @@
       <td>{{ d.raw.get('group') or '-' }}</td>
       <td>{{ d.model or '-' }}</td>
       <td><code class="did" title="{{ d.did }}">{{ d.did }}</code></td>
-      <td class="muted">{{ suppressed.get(name) or d.parent_did or '-' }}</td>
+      {% set parent = result.devices|selectattr('did', 'equalto', d.parent_did)|first if d.parent_did else None %}
+      <td class="muted">{{ suppressed.get(name) or (parent.raw.get('display_name') or parent.name if parent else '') or d.raw.get('parent_model') or d.parent_did or '-' }}</td>
     </tr>
     {% endfor %}
   </table>

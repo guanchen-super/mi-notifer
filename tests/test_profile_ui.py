@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 
 import pytest
 
 from src.app_context import AppContext
+from src.models import Device, DeviceState
 from src.web.app import create_app
 
 CSRF = {"X-CSRF-Token": "t"}
@@ -213,3 +215,58 @@ def test_single_profile_save_still_works(web):
     p = profiles(ctx)["阳台灯"]
     assert p.muted_until is not None
     assert p.display_name == "阳台灯"
+
+
+def test_cloud_room_overrides_group(web):
+    """云端给了 room_name 就以它为准，并把结果同步进档案。"""
+    _, ctx = web
+    save(ctx, "客厅灯", group="旧分组")
+
+    kept, _ = ctx.resolver.apply([
+        Device(did="d1", name="客厅灯", state=DeviceState.ONLINE, room="客厅", raw={}),
+    ])
+
+    assert kept[0].raw["group"] == "客厅"
+    assert profiles(ctx)["客厅灯"].group == "客厅"
+
+
+def test_without_room_keeps_profile_group(web):
+    """数据源没有房间信息（如 HA）时，沿用档案里的分组。"""
+    _, ctx = web
+    save(ctx, "台灯", group="书房")
+
+    kept, _ = ctx.resolver.apply([
+        Device(did="d2", name="台灯", state=DeviceState.ONLINE, raw={}),
+    ])
+
+    assert kept[0].raw["group"] == "书房"
+
+
+def test_devices_page_explains_group_source(web):
+    client, _ = web
+    html = client.get("/devices?tab=devices").data.decode("utf-8")
+    # 空缓存下没有房间信息：页面应说明分组沿用档案，而不是让人以为坏了
+    assert "没有返回房间信息" in html
+    assert "f-group" not in html  # 分组不再提供手动输入
+
+
+def test_lan_ip_column_follows_toggle(web):
+    client, ctx = web
+    ctx._devices_cache = [
+        Device(did="d9", name="台灯", state=DeviceState.ONLINE,
+               raw={"display_name": "台灯", "localip": "192.168.1.20"}),
+        Device(did="d10", name="门锁", state=DeviceState.ONLINE,
+               raw={"display_name": "门锁"}),
+    ]
+    ctx._devices_cache_at = datetime.now()
+
+    html = client.get("/devices?tab=devices").data.decode("utf-8")
+    assert "192.168.1.20" not in html
+    assert "<th>IP</th>" not in html
+
+    ctx.runtime.set("show_lan_ip", True)
+    html2 = client.get("/devices?tab=devices").data.decode("utf-8")
+    assert "<th>IP</th>" in html2
+    assert "192.168.1.20" in html2
+    # 没有 IP 的设备不能凭空造一个值
+    assert html2.count("192.168.1.20") == 1

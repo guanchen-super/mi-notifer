@@ -97,6 +97,15 @@
 </div>
 
 <div class="card">
+  <h2>界面显示</h2>
+  {% set ui = (cfg.get('ui') or {}) %}
+  <label><input type="checkbox" name="show_lan_ip" {{ 'checked' if ui.get('show_lan_ip') }} style="width:auto"> 在设备列表显示局域网 IP</label>
+  <div class="muted" style="margin-top:8px;line-height:1.7">
+    仅 Web 页面显示，<b>不写入报告、通知与历史记录</b>；设备没有局域网 IP 时留空。
+  </div>
+</div>
+
+<div class="card">
   <h2>心跳</h2>
   <label><input type="checkbox" name="heartbeat_enabled" {{ 'checked' if cfg.heartbeat.enabled }} style="width:auto"> 启用低频心跳（证明服务存活）</label>
   <label>心跳间隔（小时）</label>

@@ -17,6 +17,7 @@ OVERRIDABLE: dict[str, tuple[str, type]] = {
     "ha_notify_enabled": ("notify.home_assistant.enabled", bool),
     "ha_notify_service": ("notify.home_assistant.service", str),
     "deadman_url": ("notify.deadman.url", str),
+    "show_lan_ip": ("ui.show_lan_ip", bool),
     "offline_threshold": ("detection.offline_threshold", int),
     "recovery_cooldown_minutes": ("detection.recovery_cooldown_minutes", int),
     "suppress_gateway_children": ("detection.suppress_gateway_children", bool),

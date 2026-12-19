@@ -26,6 +26,11 @@ provider:
     # 一个设备聚合的实体判定方式：all_unavailable（全部实体不可用才算离线）| any_unavailable
     aggregation: all_unavailable
 
+# Web 界面显示选项
+ui:
+  # 在设备列表显示局域网 IP（仅页面展示，不写入报告/通知/历史）
+  show_lan_ip: false
+
 # 检测与告警判定
 detection:
   # 检测周期（crontab 格式，默认每 5 分钟）；被调度器读取

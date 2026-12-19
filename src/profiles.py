@@ -168,6 +168,10 @@ class ProfileResolver:
         profiles, by_did, by_name = self._build_index()
         kept: list[Device] = []
         report: list[dict] = []
+        # 云端房间优先：数据源返回 room_name 时分组以它为准，不再用手填值。
+        # 没有房间信息的数据源（如 HA）沿用档案分组，避免整列变空。
+        has_room = any(str(getattr(dev, "room", "") or "").strip() for dev in devices)
+        group_updates: dict[str, str] = {}
         for dev in devices:
             profile, how = self._resolve_indexed(dev, profiles, by_did, by_name)
             if profile is None:
@@ -188,7 +192,13 @@ class ProfileResolver:
             # 把档案里的展示信息回写到设备，供报告/通知使用
             dev.raw["profile_key"] = profile.canonical_key
             dev.raw["display_name"] = profile.display_name
-            dev.raw["group"] = profile.group
+            room = str(dev.room or "").strip()
+            if has_room and room:
+                dev.raw["group"] = room
+                if profile.group != room:
+                    group_updates[profile.canonical_key] = room
+            else:
+                dev.raw["group"] = profile.group
             # 永久静音与临时静音合并成一个"当前是否静音"的结论：
             # detector 只认 raw["muted"]，不必知道两种静音的区别。
             dev.raw["muted"] = profile.muted or muted_until_active(profile.muted_until)
@@ -200,4 +210,7 @@ class ProfileResolver:
                 "did": dev.did, "name": dev.name, "match": how,
                 "profile_key": profile.canonical_key, "ignored": False,
             })
+        if group_updates:
+            # 只同步非空房间：云端没给房间的设备保留原分组，不主动清空用户数据
+            self.storage.set_profile_groups(group_updates)
         return kept, report
