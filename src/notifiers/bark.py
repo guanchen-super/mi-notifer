@@ -25,7 +25,7 @@ SOUND_MAP: dict[str, str] = {
     "heartbeat": "silent",
 }
 
-# 设备 key 形如 PpBMLSVFoGouRSTTGY9fFd：字母数字与 _-，官方/自建都适用
+# 设备 key 形如 TestKey_0123456789：字母数字与 _-，官方/自建都适用
 _KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 # 常见的"忘了替换"的占位文案。原样提交会得到 400，而页面只显示"已保存"，
 # 排障时非常难定位，因此保存与测试时都直接拦下并给出可操作的提示。
@@ -46,7 +46,7 @@ def validate_bark_key(key: str) -> str | None:
         if token in lowered:
             return f"Bark Key 仍是占位文案（含「{token}」），请填入 Bark App 中的真实 key"
     if "/" in text or " " in text:
-        return "Bark Key 只填设备 key（形如 PpBMLSVFoGouRSTTGY9fFd），不要带地址或斜杠"
+        return "Bark Key 只填设备 key（形如 TestKey_0123456789），不要带地址或斜杠"
     if not _KEY_RE.match(text):
         return "Bark Key 格式不正确：只允许字母、数字、下划线和短横线，长度 8~64"
     return None

@@ -56,7 +56,7 @@ class FakeResp:
 
 
 print("--- Bark key / server 校验 ---")
-check("合法 key 通过", validate_bark_key("PpBMLSVFoGouRSTTGY9fFd") is None)
+check("合法 key 通过", validate_bark_key("TestKey_0123456789") is None)
 check("空 key 被拒", validate_bark_key("") is not None)
 check("占位文案被拒", validate_bark_key("在这里填Bark的key") is not None)
 check("含斜杠被拒", validate_bark_key("https://api.day.app/abc") is not None)
@@ -67,7 +67,7 @@ check("缺协议头被拒", validate_bark_server("api.day.app") is not None)
 check("空 server 被拒", validate_bark_server("") is not None)
 
 print("--- Bark 失败原因回传 ---")
-n = BarkNotifier({"enabled": True, "key": "PpBMLSVFoGouRSTTGY9fFd",
+n = BarkNotifier({"enabled": True, "key": "TestKey_0123456789",
                   "server": "https://api.day.app", "group": "g"})
 with mock.patch("src.notifiers.bark.requests.post",
                 return_value=FakeResp(400, {"code": 400, "message": "invalid key"},
@@ -79,7 +79,7 @@ check("400 判定失败", ok is False)
 check("last_error 含状态码", "HTTP 400" in n.last_error)
 check("last_error 含响应体", "invalid key" in n.last_error)
 
-n2 = BarkNotifier({"enabled": True, "key": "PpBMLSVFoGouRSTTGY9fFd", "group": "g"})
+n2 = BarkNotifier({"enabled": True, "key": "TestKey_0123456789", "group": "g"})
 with mock.patch("src.notifiers.bark.requests.post",
                 return_value=FakeResp(200, {"code": 200, "message": "success"})):
     ok2 = n2.send(Event(kind="heartbeat", title="t", message="m"))
@@ -110,7 +110,7 @@ resp = client.post("/api/notify/test", data={"csrf_token": csrf})
 check("未启用 Bark 时拒绝", resp.status_code == 400 and "未启用" in resp.json["message"])
 
 ctx.runtime.set("bark_enabled", True)
-ctx.runtime.set("bark_key", "PpBMLSVFoGouRSTTGY9fFd")
+ctx.runtime.set("bark_key", "TestKey_0123456789")
 with mock.patch("src.notifiers.bark.requests.post",
                 return_value=FakeResp(200, {"code": 200, "message": "success"})):
     resp = client.post("/api/notify/test", data={"csrf_token": csrf})
@@ -133,7 +133,7 @@ ctx.runtime.set("bark_key", "")
 resp = client.post("/notify", data={"csrf_token": csrf, "bark_enabled": "on",
                                     "bark_server": "https://api.day.app"})
 check("启用但无 key 被拒", "还没有填写 key" in resp.data.decode("utf-8", "ignore"))
-ctx.runtime.set("bark_key", "PpBMLSVFoGouRSTTGY9fFd")
+ctx.runtime.set("bark_key", "TestKey_0123456789")
 
 print("--- 一键批量关联 ---")
 ctx._devices_cache = [
