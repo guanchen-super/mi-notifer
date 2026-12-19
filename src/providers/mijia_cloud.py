@@ -17,6 +17,10 @@ from .base import DeviceProvider
 
 log = logging.getLogger(__name__)
 
+# 房间缓存：成功后 6 小时再刷；失败后 10 分钟重试，别每轮检测都打一次接口
+ROOM_TTL_SECONDS = 6 * 3600
+ROOM_RETRY_SECONDS = 600
+
 
 def _to_int(value: Any, default: int = 0) -> int:
     try:
@@ -90,6 +94,27 @@ class MijiaCloudProvider(DeviceProvider):
         self.retries = max(1, int(cfg.get("retries", 2)))
         self.auth_file.parent.mkdir(parents=True, exist_ok=True)
         self._api = None
+        # 房间归属不在设备列表里，要单独查 gethome_merged 并缓存：
+        # 房间很少变，每 5 分钟拉一遍既浪费又增加被米家限流的风险。
+        self._rooms: dict[str, str] = {}
+        self._rooms_at = 0.0
+        self._rooms_ok = False
+
+    def _room_map(self) -> dict[str, str]:
+        """did -> 房间名，带缓存；失败时退回档案里的分组。"""
+        now = time.time()
+        ttl = ROOM_TTL_SECONDS if self._rooms_ok else ROOM_RETRY_SECONDS
+        if now - self._rooms_at < ttl:
+            return self._rooms
+        try:
+            self._rooms = mijia_compat.room_map(self._get_api())
+            self._rooms_ok = True
+            log.info("拉取到 %d 台设备的房间归属", len(self._rooms))
+        except Exception as exc:
+            log.warning("获取房间列表失败（分组将沿用档案）：%s", exc)
+            self._rooms_ok = False
+        self._rooms_at = now
+        return self._rooms
 
     def _get_api(self):
         if self._api is None:
@@ -118,7 +143,7 @@ class MijiaCloudProvider(DeviceProvider):
                         raw_devices.extend(mijia_compat.list_shared_devices(api))
                     except Exception as exc:  # 共享设备失败不影响主列表
                         log.warning("获取共享设备列表失败：%s", exc)
-                self._fill(result, raw_devices)
+                self._fill(result, raw_devices, self._room_map())
                 return result
             except Exception as exc:
                 last_error = exc
@@ -129,7 +154,9 @@ class MijiaCloudProvider(DeviceProvider):
         result.error = f"米家云端接口不可用：{type(last_error).__name__}: {last_error}"
         return result
 
-    def _fill(self, result: CheckResult, raw_devices: list[dict]) -> None:
+    def _fill(self, result: CheckResult, raw_devices: list[dict],
+              rooms: dict[str, str] | None = None) -> None:
+        rooms = rooms or {}
         seen: set[str] = set()
         for raw in raw_devices:
             if not isinstance(raw, dict):
@@ -140,13 +167,15 @@ class MijiaCloudProvider(DeviceProvider):
             seen.add(did)
 
             state = pick_online(raw)
+            # 少数接口会直接给 room_name；没有就用 gethome_merged 的映射
+            room = str(raw.get("room_name") or raw.get("roomName") or "") or rooms.get(did, "")
             result.devices.append(
                 Device(
                     did=did,
                     name=str(raw.get("name") or raw.get("deviceName") or did),
                     model=str(raw.get("model") or raw.get("spec_type") or ""),
                     state=state,
-                    room=str(raw.get("room_name") or raw.get("roomName") or ""),
+                    room=room,
                     parent_did=str(raw.get("parent_id") or raw.get("parentId") or ""),
                     raw=raw,
                 )

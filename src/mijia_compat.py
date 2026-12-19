@@ -67,6 +67,24 @@ def list_consumables(api: Any) -> list:
     return list(api.get_consumable_items() or [])
 
 
+def room_map(api: Any) -> dict[str, str]:
+    """did -> 房间名。
+
+    设备列表接口不返回 room_name；房间归属要单独查
+    `/v2/homeroom/gethome_merged`（库把它包装成 get_homes_list），
+    返回的 roomlist[].dids 才是 did 到房间的映射。
+    """
+    mapping: dict[str, str] = {}
+    for home in api.get_homes_list() or []:
+        for room in (home.get("roomlist") or []):
+            name = str(room.get("name") or "").strip()
+            if not name:
+                continue
+            for did in (room.get("dids") or []):
+                mapping[str(did)] = name
+    return mapping
+
+
 def missing_capabilities(api_cls: Any) -> list[str]:
     """当前库缺少的扫码私有方法，供升级回归与排障使用。"""
     return [name for name in ("_get_qr_login_data", "_complete_qr_login")
