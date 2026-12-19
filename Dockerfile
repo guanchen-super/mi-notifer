@@ -23,6 +23,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
 COPY config/ ./config/
+# 配置目录是挂载点，会遮住镜像里的 /app/config；内置默认配置另存一份，
+# 供 entrypoint 在宿主机没有 config.yaml 时播种（否则 Docker 会把挂载点建成目录）。
+COPY config/config.example.yaml /app/config.default.yaml
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # 以非 root 用户运行（UID 1000 与大多数宿主机首个用户一致，方便 ./data 挂载写权限）。
 # /data 需要写权限：认证 token、Markdown 报告、SQLite 历史都落在里面。
@@ -44,4 +49,6 @@ EXPOSE 80 8080
 HEALTHCHECK --interval=60s --timeout=5s --start-period=30s --retries=3 \
   CMD ["python", "-m", "src.healthcheck"]
 
+# 目录挂载下宿主机缺 config.yaml 时，entrypoint 会先从内置默认配置播种再启动
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["python", "-m", "src.main"]

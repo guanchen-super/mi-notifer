@@ -33,7 +33,10 @@
   <div class="card">
     <div class="muted">检测周期</div>
     <div class="stat" style="font-size:20px">{{ schedule or '未启动' }}</div>
-    <div class="muted" style="margin-top:6px">改 config.yaml 后 docker compose restart</div>
+    <div class="muted" style="margin-top:6px">
+      {% if schedule_raw %}<code style="font-size:12px">{{ schedule_raw }}</code><br>{% endif %}
+      改 config.yaml 后 docker compose restart
+    </div>
   </div>
 </div>
 

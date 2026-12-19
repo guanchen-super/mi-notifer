@@ -71,7 +71,8 @@ DATA_HOST="$(sed -n 's|^[[:space:]]*-[[:space:]]*\([^:]*\):/data.*|\1|p' docker-
 [ -n "$DATA_HOST" ] || DATA_HOST="./data"
 mkdir -p "$DATA_HOST" 2>/dev/null || echo "警告：无法创建 $DATA_HOST，请手动创建并授权"
 
-# 配置文件以 :ro 挂进容器，宿主机上必须是文件。
+# 配置目录挂进容器；宿主机缺 config.yaml 时容器入口也会自己播种，
+# 这里提前生成只是让首次部署少一次"要去日志里看"的情况。
 # 缺失时 Docker 会建一个同名目录，应用启动直接报"配置路径是目录"。
 CONFIG_FILE="$DATA_HOST/config/config.yaml"
 if [ -d "$CONFIG_FILE" ]; then

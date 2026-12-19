@@ -31,7 +31,7 @@ sh dist/backup-on-nas.sh restore <stamp>   # 恢复（会停容器，需输入 y
 
 ## 3. 修改配置（config.yaml）
 
-配置文件在宿主机 `/share/Container/mi-notifier/config/config.yaml`，以只读方式挂进容器：
+配置文件在宿主机 `/share/Container/mi-notifier/config/config.yaml`，整个 `config/` 目录挂进容器：
 
 ```bash
 vi /share/Container/mi-notifier/config/config.yaml
@@ -53,9 +53,16 @@ docker compose logs --tail 20 mi-notifier | grep 使用配置文件
 
 时间对得上说明读到了；还是旧时间，说明改的不是这个文件（或没重启）。
 
-**容器不会替你生成配置文件**：文件挂载下，宿主机缺文件会被 Docker 建成同名目录，
-应用直接报"配置路径是目录"并退出。`sh dist/deploy-on-nas.sh` 会在宿主机播种这个文件；
-不想重建容器就手动 `cp config/config.example.yaml` 过去。
+**容器会替你生成配置文件**：宿主机 `config/` 下没有 `config.yaml` 时，容器启动入口
+会从镜像内置默认配置复制一份过去，日志里能看到：
+
+```
+[entrypoint] 已从内置默认配置生成 /app/config/config.yaml（在宿主机 config/ 目录下可见，可直接编辑）
+```
+
+所以不会再有"宿主机缺文件 → Docker 建成目录 → 启动失败"的坑。
+若目录不可写（属主不是 UID 1000、只读挂载），入口会退回内置配置运行并打印警告——
+此时你改宿主机文件不会生效，先修正权限：`chown -R 1000:1000 <数据目录>/config`。
 
 **配置写错了会怎样**：
 
@@ -135,7 +142,7 @@ docker compose up -d
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 启动即退出，日志 `配置路径是目录` | compose 挂了 `config.yaml`，但宿主机没这个文件 | 删掉那个空目录，重跑 `sh dist/deploy-on-nas.sh` 会生成文件 |
+| 日志 `是目录而不是文件` | 还在用"挂单个文件"的旧写法，挂载点被 Docker 建成目录 | 改用目录挂载（compose 已默认），或删掉该目录后重建容器 |
 | 改了 config.yaml 没生效 | 改的项 Web 里也有，被 settings 表覆盖；或没重启 | 见第 3 节优先级；`docker compose restart` |
 | 检测周期改了没变 | 同时填了 cron 和 interval，cron 被忽略；或没重启 | 概览页「检测周期」卡片确认实际生效值 |
 | 页面打不开 | 容器没起来 / 端口映射不同 | `docker ps`；看日志里的"已回退到" |

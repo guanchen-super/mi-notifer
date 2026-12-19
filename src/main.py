@@ -52,7 +52,7 @@ def build_check_trigger(det: dict) -> tuple:
     if interval > 0:
         if cron:
             log.info("检测周期使用 interval_minutes=%d，忽略 cron=%r", interval, cron)
-        return IntervalTrigger(minutes=interval, timezone=tz), f"每 {interval} 分钟"
+        return IntervalTrigger(minutes=interval, timezone=tz), f"interval_minutes={interval}"
     try:
         return CronTrigger.from_crontab(cron, timezone=tz), f"cron {cron}"
     except ValueError as exc:
@@ -63,6 +63,54 @@ def build_check_trigger(det: dict) -> tuple:
         )
 
 
+def humanize_period(seconds: Optional[float]) -> str:
+    """把检测周期换算成人话：300 → "每 5 分钟"。
+
+    概览页原来直接显示 "cron */5 * * * *"，不熟 cron 的人读不出来；
+    原始表达式仍保留在卡片第二行，方便对照 config.yaml。
+    """
+    if not seconds or seconds <= 0:
+        return ""
+    total = int(round(seconds))
+    if total % 86400 == 0:
+        days = total // 86400
+        return "每天" if days == 1 else f"每 {days} 天"
+    if total % 3600 == 0:
+        hours = total // 3600
+        return "每小时" if hours == 1 else f"每 {hours} 小时"
+    if total % 60 == 0:
+        minutes = total // 60
+        return "每分钟" if minutes == 1 else f"每 {minutes} 分钟"
+    return f"每 {total} 秒"
+
+
+def schedule_summary(trigger, tz: str, raw: str) -> tuple[Optional[float], str]:
+    """采样接下来几次触发，返回 (周期秒, 展示文案)。
+
+    文案按真实触发间隔算，而不是照抄 cron；周期不固定时（例如只在白天跑）
+    直接显示原始表达式——"每 5 分钟"在夜里不成立，会误导人。
+    """
+    try:
+        from zoneinfo import ZoneInfo
+
+        tzinfo = ZoneInfo(str(tz))
+        fires = []
+        nxt = trigger.get_next_fire_time(None, datetime.now(tzinfo))
+        while nxt is not None and len(fires) < 5:
+            fires.append(nxt)
+            nxt = trigger.get_next_fire_time(nxt, nxt)
+        gaps = [int(round((b - a).total_seconds())) for a, b in zip(fires, fires[1:])]
+    except Exception as exc:
+        log.warning("无法推算检测周期，健康检查将使用默认阈值：%s", exc)
+        return None, raw
+    if not gaps:
+        return None, raw
+    period = gaps[0]
+    if len(set(gaps)) == 1:
+        return period, humanize_period(period) or raw
+    return period, raw
+
+
 def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
     def job() -> None:
         try:
@@ -70,22 +118,18 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
         except Exception as exc:
             log.exception("检测任务执行异常：%s", exc)
 
-    trigger, schedule_text = build_check_trigger(cfg["detection"])
+    trigger, schedule_raw = build_check_trigger(cfg["detection"])
     tz = cfg["detection"].get("timezone", "Asia/Shanghai")
-    ctx.schedule_text = schedule_text
+    ctx.schedule_raw = schedule_raw
+    ctx.schedule_text = schedule_raw
 
     # 相邻两次触发的间隔交给 AppContext：/healthz 用它判断"多久没检测算调度器卡死"。
     # 取不到（时区数据缺失等）就留空，health_view 会退回保守的 10 分钟阈值。
-    try:
-        from zoneinfo import ZoneInfo
-
-        tzinfo = ZoneInfo(str(tz))
-        first = trigger.get_next_fire_time(None, datetime.now(tzinfo))
-        second = trigger.get_next_fire_time(first, first) if first else None
-        if first and second:
-            ctx.expected_period_seconds = (second - first).total_seconds()
-    except Exception as exc:
-        log.warning("无法推算检测周期，健康检查将使用默认阈值：%s", exc)
+    ctx.expected_period_seconds, ctx.schedule_text = schedule_summary(trigger, tz, schedule_raw)
+    if ctx.schedule_text != schedule_raw:
+        log.info("检测周期：%s（%s）", ctx.schedule_text, schedule_raw)
+    else:
+        log.info("检测周期：%s", ctx.schedule_text)
 
     def refresh_job() -> None:
         try:

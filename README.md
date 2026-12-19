@@ -223,6 +223,7 @@ sh dist/backup-on-nas.sh restore <stamp>   # 恢复（会停容器）
 
 **改配置**：编辑宿主机上的 `/share/Container/mi-notifier/config/config.yaml`（检测周期用
 `detection.interval_minutes`，或 `cron`），然后 `docker compose restart mi-notifier`。
+宿主机没有这个文件时，容器启动会自动从内置默认配置生成一份，不会启动失败。
 Web 页面保存过的项优先于 config.yaml；优先级、校验命令与故障排查见 [docs/runbook.md](docs/runbook.md)。
 
 

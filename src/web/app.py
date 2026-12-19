@@ -321,6 +321,7 @@ def create_app(ctx: AppContext) -> Flask:
             consumables_at=consumables_at,
             health=ctx.health_view(),
             schedule=ctx.schedule_text,
+            schedule_raw=ctx.schedule_raw,
         )
 
     # ---------- 设备配置 ----------

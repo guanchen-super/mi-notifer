@@ -8,7 +8,7 @@
 <div class="card">
   <h2>切换数据源</h2>
   <div class="msg info">切换后配置自动沿用：设备档案按名称匹配，忽略/别名/分组/阈值/静音不会丢失。下一次检测起生效，无需重启容器。</div>
-  <form method="post">
+  <form method="post" id="ds-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <label>数据源</label>
     <select name="provider">
@@ -42,7 +42,9 @@ document.getElementById('test-ds').addEventListener('click',function(){
   const btn=this;
   btn.dataset.busyText=btn.textContent;
   btn.disabled=true; btn.textContent='测试中…';
-  const f=document.querySelector('form');
+  // 必须按 id 取表单：导航栏的"退出"也是个 form，按标签名取会先命中它，
+  // 导致 provider 根本没发出去，后端回"未知数据源"。
+  const f=document.getElementById('ds-form');
   const d=new FormData();
   ['provider','ha_url','ha_token','ha_clear'].forEach(function(n){
     const el=f.querySelector('[name='+n+']');
