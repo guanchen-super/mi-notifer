@@ -24,6 +24,19 @@
 </div>
 
 <div class="card">
+  <h2>Home Assistant 通知（备用通道）</h2>
+  {% set hant = (cfg.notify.get('home_assistant') or {}) %}
+  <label><input type="checkbox" name="ha_notify_enabled" {{ 'checked' if hant.get('enabled') }} style="width:auto"> 启用 HA 通知</label>
+  <label>通知服务名（如 mobile_app_iphone，带 notify. 前缀也可）</label>
+  <input name="ha_notify_service" value="{{ hant.get('service') or '' }}" placeholder="mobile_app_iphone">
+  <div class="muted" style="margin-top:10px;line-height:1.7">
+    复用「数据源」页里填的 HA 地址与长期令牌，调用 <code>/api/services/notify/&lt;服务&gt;</code>。
+    Bark 是主通道、HA 是备用通道，两条都会发，任一成功即视为已送达。<br>
+    前提：NAS 上已部署 HA，且已在 HA 里配置可用的通知服务（如手机 App 集成）。
+  </div>
+</div>
+
+<div class="card">
   <h2>检测判定</h2>
   <label>连续离线次数阈值（达到才告警）</label>
   <input name="offline_threshold" type="number" min="1" value="{{ cfg.detection.offline_threshold }}">
@@ -60,6 +73,14 @@
   <label><input type="checkbox" name="heartbeat_enabled" {{ 'checked' if cfg.heartbeat.enabled }} style="width:auto"> 启用低频心跳（证明服务存活）</label>
   <label>心跳间隔（小时）</label>
   <input name="heartbeat_hours" type="number" step="1" min="1" value="{{ cfg.heartbeat.interval_hours }}">
+  {% set dm = (cfg.notify.get('deadman') or {}) %}
+  <label style="margin-top:16px">外部存活监控地址（留空关闭）</label>
+  <input name="deadman_url" value="{{ dm.get('url') or '' }}" placeholder="https://hc-ping.com/xxxxxxxx">
+  <div class="muted" style="margin-top:8px;line-height:1.7">
+    每轮检测后 GET 一次该地址，检测失败时 GET <code>&lt;地址&gt;/fail</code>。
+    适合 healthchecks.io 这类"收不到 ping 就报警"的服务——它能发现整台 NAS 已经不在，
+    而 Bark 与 HA 通知都做不到（它们自己也要靠这台机器发请求）。
+  </div>
 </div>
 
 <div><button type="submit" class="btn">保存设置</button></div>

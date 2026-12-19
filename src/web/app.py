@@ -24,7 +24,8 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from ..app_context import AppContext, CheckBusy, CheckThrottled
 from ..models import Event, event_label
-from ..notifiers.bark import BarkNotifier, validate_bark_key, validate_bark_server
+from ..notifiers import build_notifiers
+from ..notifiers.bark import validate_bark_key, validate_bark_server
 from ..profiles import canonical_name, strip_noise
 from ..providers import build_provider
 
@@ -727,6 +728,7 @@ def create_app(ctx: AppContext) -> Flask:
             pending.append(("bark_enabled", request.form.get("bark_enabled") == "on"))
             pending.append(("heartbeat_enabled", request.form.get("heartbeat_enabled") == "on"))
             pending.append(("consumable_enabled", request.form.get("consumable_enabled") == "on"))
+            pending.append(("ha_notify_enabled", request.form.get("ha_notify_enabled") == "on"))
             pending.append(("suppress_gateway_children",
                             request.form.get("suppress_gateway_children") == "on"))
             # 服务地址要校验协议头，并统一去掉末尾斜杠（拼接 key 时会多出 //）
@@ -753,6 +755,22 @@ def create_app(ctx: AppContext) -> Flask:
                 # 勾了启用但从来没填过 key：Bark 实际不会发出任何通知，
                 # 页面却显示"已保存"，用户会以为告警正常。
                 errors.append("已启用 Bark 但还没有填写 key，请先填入设备 key")
+
+            # HA 通知：服务名是唯一必填项，地址与令牌复用「数据源」页的配置
+            if "ha_notify_service" in request.form:
+                service = request.form["ha_notify_service"].strip()
+                if request.form.get("ha_notify_enabled") == "on" and not service:
+                    errors.append("已启用 HA 通知但服务名为空，请填写如 mobile_app_iphone")
+                else:
+                    pending.append(("ha_notify_service", service))
+
+            # 外部存活监控：留空=关闭；非空必须是 http(s)
+            if "deadman_url" in request.form:
+                deadman = request.form["deadman_url"].strip()
+                if deadman and not deadman.lower().startswith(("http://", "https://")):
+                    errors.append("存活监控地址必须以 http:// 或 https:// 开头")
+                else:
+                    pending.append(("deadman_url", deadman.rstrip("/")))
 
             def _num(key: str, label: str, cast, lo: float, hi: float) -> None:
                 """数值项校验：坏值直接报错，不再静默存进 settings 表"""
@@ -793,28 +811,61 @@ def create_app(ctx: AppContext) -> Flask:
     @app.route("/api/notify/test", methods=["POST"])
     @login_required
     def api_notify_test():
-        """立即发送一条测试通知，并把 Bark 的失败原因原样回显。
+        """给所有已启用的渠道发一条测试通知，失败原因原样回显。
 
         Bark 的 400（key 无效 / 设备不存在）原因只写在响应体里，
-        原来只能去翻容器日志，排障成本很高。
+        HA 的 401/404 同理；原来只能去翻容器日志，排障成本很高。
         """
-        bark_cfg = (ctx.runtime.snapshot().get("notify") or {}).get("bark") or {}
-        if not bark_cfg.get("enabled"):
-            return jsonify({"ok": False, "message": "Bark 推送未启用：先勾选「启用 Bark 推送」并保存"}), 400
-        problem = validate_bark_key(str(bark_cfg.get("key") or ""))
-        if problem:
-            return jsonify({"ok": False, "message": problem}), 400
-        notifier = BarkNotifier(bark_cfg)
+        cfg = ctx.runtime.snapshot()
+        notify_cfg = cfg.get("notify") or {}
+        bark_cfg = notify_cfg.get("bark") or {}
+        ha_cfg = notify_cfg.get("home_assistant") or {}
+        if not bark_cfg.get("enabled") and not ha_cfg.get("enabled"):
+            return jsonify({
+                "ok": False,
+                "message": "未启用任何推送渠道：先在「通知设置」里勾选 Bark 或 HA 通知并保存",
+            }), 400
+
+        problems: list[str] = []
+        if bark_cfg.get("enabled"):
+            problem = validate_bark_key(str(bark_cfg.get("key") or ""))
+            if problem:
+                problems.append(problem)
+        if ha_cfg.get("enabled"):
+            ha_provider = (cfg.get("provider") or {}).get("home_assistant") or {}
+            if not str(ha_provider.get("url") or "").strip():
+                problems.append("HA 通知已启用，但 HA 地址为空（到「数据源」页填写）")
+            if not str(ha_cfg.get("service") or "").strip():
+                problems.append("HA 通知已启用，但通知服务名为空（如 mobile_app_iphone）")
+        if problems:
+            return jsonify({"ok": False, "message": "；".join(problems)}), 400
+
         event = Event(kind="heartbeat", title="mi-notifier 测试通知",
-                      message="收到这条说明 Bark 配置正确，可忽略。")
-        if notifier.send(event):
+                      message="收到这条说明通知渠道配置正确，可忽略。")
+        labels = {"bark": "Bark", "home_assistant": "HA 通知"}
+        sent: list[str] = []
+        failed: list[str] = []
+        for notifier in build_notifiers(cfg):
+            if not notifier.should_send(event):
+                continue
+            name = labels.get(getattr(notifier, "name", ""), getattr(notifier, "name", "?"))
+            if notifier.send(event):
+                sent.append(name)
+            else:
+                failed.append(f"{name}：{getattr(notifier, 'last_error', '') or '未知原因'}")
+        if sent and not failed:
             return jsonify({
                 "ok": True,
-                "message": f"已发送（{notifier.server}，分组 {notifier.group}），请查看手机通知",
+                "message": f"已通过 {'、'.join(sent)} 发送，请查看通知",
             })
+        if sent:
+            return jsonify({
+                "ok": False,
+                "message": f"部分成功（{'、'.join(sent)}）；失败：{'；'.join(failed)}",
+            }), 502
         return jsonify({
             "ok": False,
-            "message": "发送失败：" + (notifier.last_error or "未知原因，请查看容器日志"),
+            "message": "发送失败：" + ("；".join(failed) or "没有可用的渠道"),
         }), 502
 
     # ---------- 报告与历史 ----------

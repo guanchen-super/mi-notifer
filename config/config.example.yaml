@@ -85,5 +85,18 @@ notify:
     # 剩余百分比低于该值就提醒；米家标记为「不足/耗尽」的不受此阈值限制
     threshold: 20
 
+  # 备用通知渠道：复用 provider.home_assistant 的地址与长期令牌，
+  # 调 HA 的 /api/services/notify/<service>。Bark 挂了还有这条腿。
+  home_assistant:
+    enabled: false
+    # HA 通知服务名，例如 mobile_app_iphone（带 notify. 前缀也可以）
+    service: ""
+
+  # 外部存活信号（dead-man switch）：每轮检测后 GET 一次该地址，
+  # 检测失败时 GET <url>/fail。适合 healthchecks.io 这类"收不到 ping 就报警"
+  # 的服务——它能发现整台 NAS 已经不在，这是 Bark / HA 都做不到的。
+  deadman:
+    url: ""
+
 # 日志级别
 log_level: INFO

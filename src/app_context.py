@@ -367,10 +367,31 @@ class AppContext:
                 self._last_result = result
                 self._last_events = events
                 self._last_report = report
+            # 外部存活信号：整台 NAS 不在时，只有"收不到 ping 才报警"能发现
+            if not dry_run:
+                self._ping_deadman(result.ok)
             return result, events, report
         finally:
             with self._lock:
                 self._check_running = False
+
+    def _ping_deadman(self, ok: bool) -> None:
+        """给外部存活监控发一次 ping（healthchecks.io 这类服务）。
+
+        Bark 和 HA 都依赖这台机器能发请求；机器/容器整个不在时它们也发不出
+        告警。dead-man 服务是反向的——收不到 ping 才报警，所以补这个洞。
+        失败只记日志：它不能反过来影响检测结果。
+        """
+        url = str(self.runtime.get("notify.deadman.url", "") or "").strip()
+        if not url:
+            return
+        target = url.rstrip("/") + ("" if ok else "/fail")
+        try:
+            import requests
+
+            requests.get(target, timeout=5)
+        except Exception as exc:
+            log.warning("存活信号 ping 失败（%s）：%s", target, exc)
 
     def _build_digest(self, events: list[Event]) -> Event:
         """把同一轮的多条离线事件合成一条摘要"""

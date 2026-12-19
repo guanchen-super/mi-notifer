@@ -36,26 +36,38 @@ gen_token() {
   fi
 }
 
-if [ ! -f .env ]; then
-  cp .env.example .env
-  echo "已从 .env.example 生成 .env"
+# .env 的位置以 compose 的 env_file 为准：脚本写在项目目录、compose 却读另一个
+# 路径时，生成的 WEB_SETUP_TOKEN / DB_PATH 根本不会生效（排查起来很费劲）。
+ENV_FILE="$(sed -n 's/^[[:space:]]*env_file:[[:space:]]*\([^[:space:]].*\)$/\1/p' docker-compose.yml | head -1)"
+if [ -z "$ENV_FILE" ]; then
+  # 列表写法：env_file: 的下一行才是 "      - /path/.env"
+  ENV_FILE="$(awk '/^[[:space:]]*env_file:[[:space:]]*$/{getline; sub(/^[[:space:]]*-[[:space:]]*/, ""); print; exit}' docker-compose.yml)"
+fi
+ENV_FILE="${ENV_FILE%\"}"; ENV_FILE="${ENV_FILE#\"}"
+[ -n "$ENV_FILE" ] || ENV_FILE="./.env"
+mkdir -p "$(dirname "$ENV_FILE")" 2>/dev/null \
+  || echo "警告：无法创建 $(dirname "$ENV_FILE")，请手动创建并授权"
+
+if [ ! -f "$ENV_FILE" ]; then
+  cp .env.example "$ENV_FILE"
+  echo "已从 .env.example 生成 $ENV_FILE"
 fi
 
 # WEB_SETUP_TOKEN 只能在启动前经环境变量注入：它用于首次设置 Web 密码，
 # 而那时还没有账号，无法通过 Web 页面配置。缺就自动生成一个并写进 .env。
-if ! grep -q '^WEB_SETUP_TOKEN=' .env 2>/dev/null; then
+if ! grep -q '^WEB_SETUP_TOKEN=' "$ENV_FILE" 2>/dev/null; then
   TOKEN="$(gen_token)"
-  printf '\nWEB_SETUP_TOKEN=%s\n' "$TOKEN" >> .env
+  printf '\nWEB_SETUP_TOKEN=%s\n' "$TOKEN" >> "$ENV_FILE"
   echo
   echo "已自动生成首次设置密码令牌（请保存）："
   echo "  WEB_SETUP_TOKEN=$TOKEN"
   echo
 fi
 
-echo "其余配置（数据源/HA Token/Bark Key）启动后都能在 Web 页面修改，无需编辑 .env"
+echo "其余配置（数据源/HA Token/Bark Key）启动后都能在 Web 页面修改，无需编辑 $ENV_FILE"
 
 # 从 compose 读取实际值，避免脚本提示与配置不一致
-DATA_HOST="$(sed -n 's|.*-[[:space:]]*\([^:]*\):/data.*|\1|p' docker-compose.yml | head -1)"
+DATA_HOST="$(sed -n 's|^[[:space:]]*-[[:space:]]*\([^:]*\):/data.*|\1|p' docker-compose.yml | head -1)"
 [ -n "$DATA_HOST" ] || DATA_HOST="./data"
 mkdir -p "$DATA_HOST" 2>/dev/null || echo "警告：无法创建 $DATA_HOST，请手动创建并授权"
 
@@ -65,17 +77,17 @@ mkdir -p "$DATA_HOST" 2>/dev/null || echo "警告：无法创建 $DATA_HOST，�
 # 再把 .env 同步成同一个值，避免两处不一致导致提示与实际不符。
 WEB_PORT="$(sed -n 's/^[[:space:]]*WEB_PORT:[[:space:]]*"\{0,1\}\([0-9][0-9]*\)"\{0,1\}.*/\1/p' docker-compose.yml | head -1)"
 if [ -z "$WEB_PORT" ]; then
-  WEB_PORT="$(sed -n 's/^WEB_PORT=//p' .env 2>/dev/null | head -1 | tr -d '\r')"
+  WEB_PORT="$(sed -n 's/^WEB_PORT=//p' "$ENV_FILE" 2>/dev/null | head -1 | tr -d '\r')"
 fi
 [ -n "$WEB_PORT" ] || WEB_PORT=80
-if grep -q '^WEB_PORT=' .env 2>/dev/null; then
-  CURRENT_WEB_PORT="$(sed -n 's/^WEB_PORT=//p' .env | head -1 | tr -d '\r')"
+if grep -q '^WEB_PORT=' "$ENV_FILE" 2>/dev/null; then
+  CURRENT_WEB_PORT="$(sed -n 's/^WEB_PORT=//p' "$ENV_FILE" | head -1 | tr -d '\r')"
   if [ "$CURRENT_WEB_PORT" != "$WEB_PORT" ]; then
-    sed -i.bak "s/^WEB_PORT=.*/WEB_PORT=$WEB_PORT/" .env && rm -f .env.bak
-    echo "已把 .env 的 WEB_PORT 同步为 $WEB_PORT（与 docker-compose.yml 一致）"
+    sed -i.bak "s/^WEB_PORT=.*/WEB_PORT=$WEB_PORT/" "$ENV_FILE" && rm -f "$ENV_FILE.bak"
+    echo "已把 $ENV_FILE 的 WEB_PORT 同步为 $WEB_PORT（与 docker-compose.yml 一致）"
   fi
 else
-  printf '\nWEB_PORT=%s\n' "$WEB_PORT" >> .env
+  printf '\nWEB_PORT=%s\n' "$WEB_PORT" >> "$ENV_FILE"
 fi
 ACCESS_PORT="$(sed -n 's|.*"\([0-9][0-9]*\):[0-9][0-9]*".*|\1|p' docker-compose.yml | head -1)"
 [ -n "$ACCESS_PORT" ] || ACCESS_PORT="$WEB_PORT"
@@ -132,11 +144,11 @@ if command -v curl >/dev/null 2>&1; then
   else
     echo "警告：$ACCESS_PORT 端口无响应。若日志出现「无法绑定端口 80」，"
     echo "      说明 sysctls 未生效：改用 ports 映射 80:80，"
-    echo "      或把 .env 的 WEB_PORT 改回 8080（此时 ports 写 80:8080）。"
+    echo "      或把 $ENV_FILE 的 WEB_PORT 改回 8080（此时 ports 写 80:8080）。"
     $DC logs --tail 20 mi-notifier 2>/dev/null || true
   fi
 fi
 
 echo "首次设置密码需要下面的令牌（也在容器日志里）："
-grep '^WEB_SETUP_TOKEN=' .env || true
+grep '^WEB_SETUP_TOKEN=' "$ENV_FILE" || true
 $DC logs mi-notifier 2>/dev/null | grep WEB_SETUP_TOKEN || true

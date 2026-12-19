@@ -7,8 +7,8 @@ services:
       - "8080:80"
     volumes:
       - /share/Container/mi-notifier:/data
-      # 自定义配置（可选）。宿主机上没有这个文件时，Docker 会建一个同名**目录**
-      # 挂进来，应用读配置会报 IsADirectoryError；不需要自定义配置就注释掉下一行。
+      # 需要自定义 config.yaml 时取消下一行注释。宿主机上必须先放好这个**文件**，
+      # 否则 Docker 会建一个同名目录挂进来，应用读配置直接报 IsADirectoryError。
       # - /share/Container/mi-notifier/config/config.yaml:/app/config/config.yaml:ro
     env_file:
       - /share/Container/mi-notifier/.env

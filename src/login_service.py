@@ -16,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from . import mijia_compat
+
 log = logging.getLogger(__name__)
 
 STATE_IDLE = "idle"
@@ -147,19 +149,11 @@ class LoginService:
 
         def worker() -> None:
             try:
-                from mijiaAPI import mijiaAPI
-
                 self._seed_tmp()
-                # 让库把认证信息写到临时文件，完成后由 _write_token 原子替换
-                api = mijiaAPI(str(self._tmp_file))
-                # 扫码流程依赖库的私有方法；升级 mijiaAPI 后它们可能改名，
-                # 否则用户只会看到一句 AttributeError，猜不到是版本问题。
-                if not hasattr(api, "_get_qr_login_data"):
-                    raise RuntimeError(
-                        "当前 mijiaAPI 版本不支持扫码登录（缺少 _get_qr_login_data），"
-                        "请把 requirements.txt 里的 mijiaAPI 固定为 5.0.x"
-                    )
-                data = api._get_qr_login_data()
+                # 让库把认证信息写到临时文件，完成后由 _write_token 原子替换。
+                # 私有方法的调用与版本提示都收在 mijia_compat 里，升级库只回归那一处。
+                api = mijia_compat.open_api(self._tmp_file)
+                data = mijia_compat.qr_start(api)
                 if data.get("refreshed"):
                     # 库的 refreshed 标志不等于"认证文件确实变好"：
                     # 校验通过才覆盖；否则旧 token 若仍有效就原样保留。
@@ -192,12 +186,7 @@ class LoginService:
                 )
                 log.info("二维码已生成，等待扫码（%d 字节）", len(qr_image))
 
-                if not hasattr(api, "_complete_qr_login"):
-                    raise RuntimeError(
-                        "当前 mijiaAPI 版本不支持扫码登录（缺少 _complete_qr_login），"
-                        "请把 requirements.txt 里的 mijiaAPI 固定为 5.0.x"
-                    )
-                api._complete_qr_login(data)  # 库写 self._tmp_file
+                mijia_compat.qr_finish(api, data)  # 库写 self._tmp_file
                 self._write_token(api)  # 原子替换到 auth_file
                 self._set(STATE_SUCCESS, "登录成功，认证信息已保存", qr_url=None, qr_image=None)
                 log.info("扫码登录完成")
@@ -262,14 +251,12 @@ class LoginService:
         if not self._op_lock.acquire(blocking=False):
             return {"refreshed": False, "message": "已有登录/刷新操作进行中"}
         try:
-            from mijiaAPI import mijiaAPI
-
             old = self._read_auth(self.auth_file) or {}
             before = self._expire_of(old)
             self._seed_tmp()
-            api = mijiaAPI(str(self._tmp_file))
-            # check_new_msg 内部会用 passToken 刷新 serviceToken，写临时文件
-            api.check_new_msg(refresh_token=True)
+            api = mijia_compat.open_api(self._tmp_file)
+            # 内部会用 passToken 刷新 serviceToken，写临时文件
+            mijia_compat.refresh(api)
             new = getattr(api, "auth_data", None)
             after = self._expire_of(new)
             # 原实现先 _write_token 再检查有效期：库若静默失败并把 auth_data

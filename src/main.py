@@ -147,7 +147,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
-    cfg = cfgmod.load_config(args.config)
+    try:
+        cfg = cfgmod.load_config(args.config)
+    except (FileNotFoundError, RuntimeError) as exc:
+        # 配置路径是目录（bind mount 把文件挂成了目录）这类问题，
+        # 直接给一句可操作的提示，不要甩一屏 traceback
+        print(f"配置加载失败：{exc}", file=sys.stderr)
+        return 2
     setup_logging(cfg.get("log_level", "INFO"))
     ctx = AppContext(args.config, base_cfg=cfg)  # 复用已加载配置，避免重复读盘
 

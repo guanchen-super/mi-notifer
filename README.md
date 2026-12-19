@@ -16,6 +16,7 @@ Web 后台提供：设备配置（忽略/别名/分组/单设备阈值/静音）
 1. 云端状态有缓存延迟，设备断电后米家 App 可能过一阵才显示离线；
 2. 社区接口非官方，可能随小米接口调整而失效（失效时会推送 `provider_error`，不会静默）；
 3. 米家云登录 token 约一个月需重新扫码一次（有效期到时推送告警提醒）。
+4. Home Assistant 数据源与 HA 通知通道按官方 REST 文档实现，**尚未在真实 HA 上验证**；切换前先用「数据源 → 测试连接」确认。
 
 为抑制误报与噪音，实现了：连续 N 次离线才告警、恢复通知、**离线比例超阈值判定为云端故障并抑制逐台告警**、低频心跳证明服务存活。
 
@@ -108,6 +109,8 @@ Web 端另有 30 秒服务端节流：前端只禁用按钮，挡不住脚本或
 - **同轮离线汇总**：同一轮有 3 台及以上设备同时达到阈值时，合并成一条"N 台设备离线"摘要推送（逐台事件仍照常入库，历史粒度不丢）。Bark 连发会被限流，逐台推既刷屏又容易丢消息。
 
 离线通知正文会带"最后在线于 MM-DD HH:MM"，直接区分"刚断网"和"早就没上线"。
+
+**两条推送通道**：Bark 为主、Home Assistant 通知为备（复用「数据源」里的 HA 地址与长期令牌），两条都发、任一成功即视为送达。另可配置外部存活监控（`notify.deadman.url`）：每轮检测后 GET 一次该地址，检测失败时 GET `<地址>/fail`——整台 NAS 失联时，只有"收不到 ping"能发现，Bark 和 HA 通知都做不到。
 
 ## 服务自身是否还在干活
 
@@ -206,6 +209,18 @@ python -m src.main --no-web          # 只跑检测调度器，不启动 Web
 python -m src.main --web-port 9090   # 自定义 Web 端口
 ```
 
+## 备份与恢复
+
+```bash
+sh dist/backup-on-nas.sh              # 备份 DB + 米家 token + .env，并做 integrity_check
+sh dist/backup-on-nas.sh list         # 看现有备份
+sh dist/backup-on-nas.sh restore <stamp>   # 恢复（会停容器）
+```
+
+备份落在数据卷的 `backups/` 下，默认保留最近 7 份。**同一块盘只防误删和库损坏**，
+请用 Hybrid Backup Sync 把该目录同步到另一块盘或异地。
+完整步骤（演练、换 token、回滚镜像、故障速查）见 [docs/runbook.md](docs/runbook.md)。
+
 
 
 ## 目录结构
@@ -219,6 +234,7 @@ src/
   models.py               统一数据模型
   profiles.py             设备档案与跨数据源名称匹配
   login_service.py        扫码异步服务与 token 状态
+  mijia_compat.py         mijiaAPI 适配层：私有方法与版本提示收在一处
   healthcheck.py          容器健康检查：探 /healthz，含"多久没检测"判定
   providers/
     base.py               数据源接口
@@ -229,12 +245,15 @@ src/
   reporter.py             Markdown 报告
   notifiers/
     base.py               通知渠道接口（后续扩展其它渠道的入口）
-    bark.py               Bark 推送
+    bark.py               Bark 推送（主通道）
+    home_assistant.py     HA 通知（备用通道，复用数据源的地址与令牌）
   web/
     app.py                Web 路由与鉴权
     templates/            页面模板
 config/config.example.yaml
 data/                     运行时数据（token、报告、DB），已挂载持久化
+docs/runbook.md           运维手册：备份恢复 / 换 token / 回滚 / 故障速查
+dist/backup-on-nas.sh     备份与恢复脚本
 tests/selftest.py         核心检测逻辑自检
 tests/test_web.py         档案匹配 / 跨源沿用 / Web 鉴权自检
 tests/test_fixes.py       历轮审计问题的回归用例
@@ -244,6 +263,9 @@ tests/test_insight.py     网关合并告警 / 事件历史 / 在线率趋势 / 
 tests/conftest.py         pytest 入口：让 src 可导入，排除脚本式自检
 tests/test_selfchecks.py  以子进程逐个执行上面六个自检脚本
 tests/test_new_features.py 本轮加固的行为回归（判定口径 / 节流 / 健康检查 / 静音等）
+tests/test_profile_ui.py  设备页页签 / 配置弹窗 / 批量配置接口
+tests/test_channels.py    HA 通知渠道与 dead-man 存活信号
+tests/test_mijia_compat.py mijiaAPI 升级回归（库未安装时跳过）
 ```
 
 
@@ -261,7 +283,7 @@ ruff check src          # 静态检查（语法 / 未定义名 / 未使用导入
 `tests/test_new_features.py`（网关抑制口径、HA 档案折叠、时间基准、档案清零、节流、
 `/healthz`、临时静音、最后在线时间、离线汇总）。
 
-CI 见 `.gitea/workflows/ci.yml`：Python 3.12 上跑 `ruff check src` 与 `python -m pytest -q`。
+CI 见 `.gitea/workflows/ci.yml`：Python 3.12 上跑 `ruff check src` 与 `python -m pytest -q`。工作流需要 Gitea 启用 Actions 并注册 runner，否则只会停在排队状态，不影响服务运行。
 
 ## 扩展其它推送渠道
 

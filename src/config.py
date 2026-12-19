@@ -38,6 +38,9 @@ ENV_MAP: dict[str, tuple[str, type]] = {
     "BARK_SERVER": ("notify.bark.server", str),
     "BARK_KEY": ("notify.bark.key", str),
     "BARK_GROUP": ("notify.bark.group", str),
+    "HA_NOTIFY_ENABLED": ("notify.home_assistant.enabled", bool),
+    "HA_NOTIFY_SERVICE": ("notify.home_assistant.service", str),
+    "DEADMAN_URL": ("notify.deadman.url", str),
     "CONSUMABLE_ENABLED": ("notify.consumable.enabled", bool),
     "CONSUMABLE_THRESHOLD": ("notify.consumable.threshold", int),
     "LOG_LEVEL": ("log_level", str),
@@ -96,6 +99,14 @@ def load_config(path: str | Path | None = None) -> dict:
             cfg_path = fallback
         else:
             raise FileNotFoundError(f"配置文件不存在：{cfg_path}")
+    if cfg_path.is_dir():
+        # 宿主机上漏建 config.yaml 时，Docker 会把 bind mount 建成同名目录。
+        # 直接 open() 只会得到 IsADirectoryError，很难从堆栈看出是挂载问题。
+        raise RuntimeError(
+            f"配置路径是目录而不是文件：{cfg_path}。"
+            "如果是容器里的 bind mount，请先在宿主机创建同名文件，"
+            "或注释掉 docker-compose.yml 里那行挂载。"
+        )
     with cfg_path.open("r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
 

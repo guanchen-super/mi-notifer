@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .. import mijia_compat
 from ..models import CheckResult, Consumable, Device, DeviceState, ProviderSpec
 from .base import DeviceProvider
 
@@ -92,21 +93,9 @@ class MijiaCloudProvider(DeviceProvider):
 
     def _get_api(self):
         if self._api is None:
-            try:
-                from mijiaAPI import mijiaAPI
-            except ImportError as exc:
-                raise RuntimeError(
-                    "缺少 mijiaAPI 依赖，请在容器中执行 pip install mijiaAPI 或重建镜像"
-                ) from exc
             # 库的认证文件默认在 ~/.config/mijia-api/auth.json，这里显式指定以便挂载卷持久化。
-            # 扫码写入采用「临时文件 + 原子替换」，正常不会读到半截 JSON；
-            # 但若历史上残留损坏文件，给出明确错误而不是让检测静默失败。
-            try:
-                self._api = mijiaAPI(str(self.auth_file))
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"认证文件格式损坏（{self.auth_file}），请在后台重新扫码登录：{exc}"
-                ) from exc
+            # 依赖缺失、认证文件损坏的提示统一由 mijia_compat 给出。
+            self._api = mijia_compat.open_api(self.auth_file)
         return self._api
 
     def login(self) -> bool:
@@ -123,10 +112,10 @@ class MijiaCloudProvider(DeviceProvider):
         for attempt in range(1, self.retries + 1):
             try:
                 api = self._get_api()
-                raw_devices = list(api.get_devices_list() or [])
+                raw_devices = mijia_compat.list_devices(api)
                 if self.include_shared:
                     try:
-                        raw_devices.extend(list(api.get_shared_devices_list() or []))
+                        raw_devices.extend(mijia_compat.list_shared_devices(api))
                     except Exception as exc:  # 共享设备失败不影响主列表
                         log.warning("获取共享设备列表失败：%s", exc)
                 self._fill(result, raw_devices)
@@ -172,7 +161,7 @@ class MijiaCloudProvider(DeviceProvider):
         不能跟着 5 分钟一轮的检测跑——米家对这类接口有频控。
         """
         api = self._get_api()
-        items = api.get_consumable_items() or []
+        items = mijia_compat.list_consumables(api)
         out: list[Consumable] = []
         for item in items:
             if not isinstance(item, dict):
