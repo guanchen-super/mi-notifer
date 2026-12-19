@@ -7,9 +7,12 @@ services:
       - "8080:80"
     volumes:
       - /share/Container/mi-notifier:/data
-      # 需要自定义 config.yaml 时取消下一行注释。宿主机上必须先放好这个**文件**，
-      # 否则 Docker 会建一个同名目录挂进来，应用读配置直接报 IsADirectoryError。
-      # - /share/Container/mi-notifier/config/config.yaml:/app/config/config.yaml:ro
+      # 配置文件：直接编辑宿主机上的 config/config.yaml，改完执行
+      #   docker compose restart mi-notifier
+      # 生效（进程启动时才读配置；改的是 .env 则要 up -d 重建容器）。
+      # 首次部署时 deploy-on-nas.sh 会从 config.example.yaml 生成它；
+      # 若宿主机上没有这个**文件**，Docker 会建一个同名目录挂进来，应用会直接报错。
+      - /share/Container/mi-notifier/config/config.yaml:/app/config/config.yaml:ro
     env_file:
       - /share/Container/mi-notifier/.env
     environment:

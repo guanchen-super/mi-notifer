@@ -71,6 +71,24 @@ DATA_HOST="$(sed -n 's|^[[:space:]]*-[[:space:]]*\([^:]*\):/data.*|\1|p' docker-
 [ -n "$DATA_HOST" ] || DATA_HOST="./data"
 mkdir -p "$DATA_HOST" 2>/dev/null || echo "警告：无法创建 $DATA_HOST，请手动创建并授权"
 
+# 配置文件以 :ro 挂进容器，宿主机上必须是文件。
+# 缺失时 Docker 会建一个同名目录，应用启动直接报"配置路径是目录"。
+CONFIG_FILE="$DATA_HOST/config/config.yaml"
+if [ -d "$CONFIG_FILE" ]; then
+  echo "错误：$CONFIG_FILE 是目录（Docker 在文件缺失时建的空目录）。"
+  echo "      确认目录为空后执行 rmdir \"$CONFIG_FILE\"，再重新运行本脚本。"
+  exit 1
+fi
+if [ ! -f "$CONFIG_FILE" ]; then
+  mkdir -p "$(dirname "$CONFIG_FILE")" 2>/dev/null || true
+  if [ -f config/config.example.yaml ]; then
+    cp config/config.example.yaml "$CONFIG_FILE"
+    echo "已生成配置文件：$CONFIG_FILE（可编辑，改完 docker compose restart）"
+  else
+    echo "警告：缺少 config/config.example.yaml，无法生成 $CONFIG_FILE"
+  fi
+fi
+
 # 访问端口：compose 里有 "宿主:容器" 映射就用左侧宿主端口；
 # qnet 静态 IP 模式没有 ports，直接用容器内的 WEB_PORT（默认 80）。
 # 容器内端口以 compose 的 environment 为准（它覆盖 env_file），

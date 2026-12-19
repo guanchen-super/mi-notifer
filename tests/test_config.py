@@ -22,3 +22,15 @@ def test_example_config_loads():
     cfg = cfgmod.load_config()
     assert cfg["provider"]["active"] in ("mijia_cloud", "home_assistant")
     assert "detection" in cfg and "report" in cfg
+
+
+def test_interval_minutes_range_is_validated():
+    cfg = cfgmod.load_config()
+    cfg["detection"]["interval_minutes"] = 2000
+    assert any("interval_minutes" in e for e in cfgmod.validate(cfg))
+
+    cfg["detection"]["interval_minutes"] = "10"
+    assert any("interval_minutes" in e for e in cfgmod.validate(cfg))
+
+    cfg["detection"]["interval_minutes"] = 10
+    assert not any("interval_minutes" in e for e in cfgmod.validate(cfg))

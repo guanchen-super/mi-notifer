@@ -168,6 +168,7 @@ Web 端另有 30 秒服务端节流：前端只禁用按钮，挡不住脚本或
 | ---------------------------------------------------------- | ----------------------------------------------------------- | ------------------ |
 | `PROVIDER`                                                 | `mijia_cloud` / `home_assistant`                            | `mijia_cloud`      |
 | `CHECK_CRON`                                               | 检测周期（cron）                                                  | `*/5 * * * *`      |
+| `CHECK_INTERVAL_MINUTES`                                   | 固定检测间隔（分钟），>0 时优先于 `CHECK_CRON`                             | `0`                |
 | `OFFLINE_THRESHOLD`                                        | 连续几次离线才告警                                                   | `2`                |
 | `RECOVERY_COOLDOWN_MINUTES`                                | 恢复后多少分钟内再次离线不重复告警（0 关闭）                                     | `30`               |
 | `SUPPRESS_GATEWAY_CHILDREN`                                | 网关离线时合并其下子设备的告警                                             | `true`             |
@@ -212,14 +213,17 @@ python -m src.main --web-port 9090   # 自定义 Web 端口
 ## 备份与恢复
 
 ```bash
-sh dist/backup-on-nas.sh              # 备份 DB + 米家 token + .env，并做 integrity_check
+sh dist/backup-on-nas.sh              # 备份 DB + 米家 token + .env + config.yaml，并做 integrity_check
 sh dist/backup-on-nas.sh list         # 看现有备份
 sh dist/backup-on-nas.sh restore <stamp>   # 恢复（会停容器）
 ```
 
 备份落在数据卷的 `backups/` 下，默认保留最近 7 份。**同一块盘只防误删和库损坏**，
 请用 Hybrid Backup Sync 把该目录同步到另一块盘或异地。
-完整步骤（演练、换 token、回滚镜像、故障速查）见 [docs/runbook.md](docs/runbook.md)。
+
+**改配置**：编辑宿主机上的 `/share/Container/mi-notifier/config/config.yaml`（检测周期用
+`detection.interval_minutes`，或 `cron`），然后 `docker compose restart mi-notifier`。
+Web 页面保存过的项优先于 config.yaml；优先级、校验命令与故障排查见 [docs/runbook.md](docs/runbook.md)。
 
 
 

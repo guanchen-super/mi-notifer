@@ -65,6 +65,8 @@ class AppContext:
         # 检测周期（秒），由 main.start_scheduler 按 cron 算好后写入；
         # /healthz 用它判断"多久没检测就算调度器卡死"。
         self.expected_period_seconds: Optional[float] = None
+        # 人类可读的周期描述（"每 5 分钟" / "cron */5 * * * *"），概览页展示用
+        self.schedule_text: str = ""
 
         self.login_service = self._make_login_service()
 

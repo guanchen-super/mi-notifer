@@ -21,6 +21,7 @@ from typing import Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from . import config as cfgmod
 from .app_context import AppContext
@@ -36,6 +37,32 @@ def setup_logging(level: str) -> None:
     )
 
 
+def build_check_trigger(det: dict) -> tuple:
+    """按配置构造检测触发器，返回 (trigger, 人类可读的描述)。
+
+    interval_minutes > 0 时按固定间隔跑，否则用 cron；两者都写时以间隔为准，
+    并打日志说明——否则"改了 cron 没反应"会被当成 bug 查半天。
+    """
+    tz = det.get("timezone", "Asia/Shanghai")
+    try:
+        interval = int(det.get("interval_minutes") or 0)
+    except (TypeError, ValueError):
+        interval = 0
+    cron = det.get("cron", "*/5 * * * *")
+    if interval > 0:
+        if cron:
+            log.info("检测周期使用 interval_minutes=%d，忽略 cron=%r", interval, cron)
+        return IntervalTrigger(minutes=interval, timezone=tz), f"每 {interval} 分钟"
+    try:
+        return CronTrigger.from_crontab(cron, timezone=tz), f"cron {cron}"
+    except ValueError as exc:
+        log.error("cron 表达式无效：%s（%s），使用默认周期", cron, exc)
+        return (
+            CronTrigger.from_crontab("*/5 * * * *", timezone=tz),
+            "cron */5 * * * *（回退）",
+        )
+
+
 def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
     def job() -> None:
         try:
@@ -43,13 +70,9 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
         except Exception as exc:
             log.exception("检测任务执行异常：%s", exc)
 
-    cron = cfg["detection"].get("cron", "*/5 * * * *")
+    trigger, schedule_text = build_check_trigger(cfg["detection"])
     tz = cfg["detection"].get("timezone", "Asia/Shanghai")
-    try:
-        trigger = CronTrigger.from_crontab(cron, timezone=tz)
-    except ValueError as exc:
-        log.error("cron 表达式无效：%s（%s），使用默认周期", cron, exc)
-        trigger = CronTrigger.from_crontab("*/5 * * * *", timezone=tz)
+    ctx.schedule_text = schedule_text
 
     # 相邻两次触发的间隔交给 AppContext：/healthz 用它判断"多久没检测算调度器卡死"。
     # 取不到（时区数据缺失等）就留空，health_view 会退回保守的 10 分钟阈值。

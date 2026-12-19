@@ -3,6 +3,10 @@
 {% block content %}
 <h1>通知与检测设置</h1>
 {% if message %}<div class="msg ok">{{ message }}</div>{% endif %}
+<div class="msg info">
+  本页保存的设置存在数据库里，<b>优先于 config.yaml</b>；检测周期（<code>cron</code> / <code>interval_minutes</code>）只认 config.yaml，
+  改完执行 <code>docker compose restart mi-notifier</code> 生效。
+</div>
 
 <form method="post">
 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

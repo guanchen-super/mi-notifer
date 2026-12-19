@@ -23,6 +23,7 @@ ENV_MAP: dict[str, tuple[str, type]] = {
     # 默认 compose 不挂载 config.yaml，没有这个环境变量，聚合方式在容器里改不了
     "HA_AGGREGATION": ("provider.home_assistant.aggregation", str),
     "CHECK_CRON": ("detection.cron", str),
+    "CHECK_INTERVAL_MINUTES": ("detection.interval_minutes", int),
     "TZ": ("detection.timezone", str),
     "OFFLINE_THRESHOLD": ("detection.offline_threshold", int),
     "RECOVERY_COOLDOWN_MINUTES": ("detection.recovery_cooldown_minutes", int),
@@ -146,6 +147,9 @@ def validate(cfg: dict) -> list[str]:
     ratio = _safe_get(cfg, "detection.cloud_failure_ratio", 1)
     if not isinstance(ratio, (int, float)) or not 0 < ratio <= 1:
         errors.append("detection.cloud_failure_ratio 必须在 (0, 1] 区间")
+    interval = _safe_get(cfg, "detection.interval_minutes", 0)
+    if not isinstance(interval, int) or not 0 <= interval <= 1440:
+        errors.append("detection.interval_minutes 必须是 0~1440 的整数（0 表示用 cron）")
     agg = _safe_get(cfg, "provider.home_assistant.aggregation", AGGREGATION_ALL)
     if not valid_aggregation(agg):
         errors.append(

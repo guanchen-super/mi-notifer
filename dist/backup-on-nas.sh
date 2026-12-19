@@ -101,10 +101,14 @@ case "$MODE" in
       if [ -f /data/backups/env-$STAMP ]; then
         cp /data/backups/env-$STAMP /data/.env
       fi
+      if [ -f /data/backups/config-$STAMP ]; then
+        mkdir -p /data/config
+        cp /data/backups/config-$STAMP /data/config/config.yaml
+      fi
     "
     echo "启动容器…"
     docker start "$CONTAINER" >/dev/null
-    echo "已恢复 $STAMP。若 env 有变化，请执行 docker compose up -d 让它重新读取。"
+    echo "已恢复 $STAMP（DB、token、.env、config.yaml）。config 有变化时执行 docker compose restart 生效。"
     ;;
 
   backup)
@@ -121,6 +125,13 @@ case "$MODE" in
       chmod 600 "$BACKUP_HOST/env-$STAMP" 2>/dev/null || true
     else
       echo "提示：没找到 $ENV_FILE，本次备份不含 .env"
+    fi
+
+    # config.yaml 现在是可编辑的活配置，必须一起备份，否则恢复后参数回到默认值
+    CONFIG_FILE="$DATA_HOST/config/config.yaml"
+    if [ -f "$CONFIG_FILE" ]; then
+      cp "$CONFIG_FILE" "$BACKUP_HOST/config-$STAMP"
+      chmod 600 "$BACKUP_HOST/config-$STAMP" 2>/dev/null || true
     fi
 
     echo "=== 生成一致性快照（sqlite backup API）==="
@@ -178,7 +189,8 @@ for old in dbs[:-keep]:
     s = os.path.basename(old)[len("mi-notifier-"):-3]
     for path in (old,
                  os.path.join(bdir, "auth-%s.json" % s),
-                 os.path.join(bdir, "env-%s" % s)):
+                 os.path.join(bdir, "env-%s" % s),
+                 os.path.join(bdir, "config-%s" % s)):
         if os.path.exists(path):
             os.remove(path)
             removed += 1

@@ -30,6 +30,9 @@ provider:
 detection:
   # 检测周期（crontab 格式，默认每 5 分钟）；被调度器读取
   cron: "*/5 * * * *"
+  # 固定间隔（分钟）：填 >0 时优先于 cron，0 表示用上面的 cron。
+  # 两种写法二选一；改完执行 docker compose restart mi-notifier 生效。
+  interval_minutes: 0
   timezone: Asia/Shanghai
   # 连续 N 次检测到离线才判定为离线并推送
   offline_threshold: 2

@@ -30,6 +30,11 @@
       {% if checks %}{{ checks[0].online }}/{{ checks[0].total }} 在线{% else %}暂无{% endif %}
     </div>
   </div>
+  <div class="card">
+    <div class="muted">检测周期</div>
+    <div class="stat" style="font-size:20px">{{ schedule or '未启动' }}</div>
+    <div class="muted" style="margin-top:6px">改 config.yaml 后 docker compose restart</div>
+  </div>
 </div>
 
 <div class="card">
