@@ -18,7 +18,18 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # 不使用 actions/checkout：runner 会从 github.com 下载该 action，NAS 网络不稳定时会超时。
+      # 直接用 Gitea 内部地址克隆，job 容器与 Gitea 同在 gitea_default 网络。
+      - name: 检出代码
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -eu
+          git clone "http://x-access-token:${GITHUB_TOKEN}@gitea:3000/${GITHUB_REPOSITORY}.git" .
+          git checkout "$GITHUB_SHA"
       # 不再使用 setup-python：它会从 github.com 下载 Python 包，NAS 网络不稳定时会超时。
       # 直接使用 runner 镜像自带的 python3。
       - name: 检查 Python
@@ -39,7 +50,16 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: 检出代码
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -eu
+          git clone "http://x-access-token:${GITHUB_TOKEN}@gitea:3000/${GITHUB_REPOSITORY}.git" .
+          git checkout "$GITHUB_SHA"
 
       - name: 检查 registry 配置
         env:
