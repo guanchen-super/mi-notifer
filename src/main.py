@@ -33,7 +33,7 @@ log = logging.getLogger("mi-notifier")
 # 打印原始字段前必须脱敏：token 能直接控制设备，uid/mac/位置属于隐私。
 _SENSITIVE_KEYS = {
     "token", "passtoken", "uid", "mac", "localip", "bssid", "ssid",
-    "longitude", "latitude",
+    "longitude", "latitude", "internet_ip",
 }
 
 

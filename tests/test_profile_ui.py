@@ -243,11 +243,21 @@ def test_without_room_keeps_profile_group(web):
 
 
 def test_devices_page_explains_group_source(web):
-    client, _ = web
+    client, ctx = web
     html = client.get("/devices?tab=devices").data.decode("utf-8")
-    # 空缓存下没有房间信息：页面应说明分组沿用档案，而不是让人以为坏了
+    # 空缓存下没有房间信息：页面应说明可手动设置，并渲染分组输入
     assert "没有返回房间信息" in html
-    assert "f-group" not in html  # 分组不再提供手动输入
+    assert 'id="f-group"' in html
+
+    ctx._devices_cache = [
+        Device(did="d1", name="客厅灯", state=DeviceState.ONLINE, room="客厅",
+               raw={"display_name": "客厅灯"}),
+    ]
+    ctx._devices_cache_at = datetime.now()
+    html2 = client.get("/devices?tab=devices").data.decode("utf-8")
+    # 有房间时分组只读，不再渲染输入框
+    assert "分组取自云端房间" in html2
+    assert 'id="f-group"' not in html2
 
 
 def test_lan_ip_column_follows_toggle(web):
@@ -255,6 +265,8 @@ def test_lan_ip_column_follows_toggle(web):
     ctx._devices_cache = [
         Device(did="d9", name="台灯", state=DeviceState.ONLINE,
                raw={"display_name": "台灯", "localip": "192.168.1.20"}),
+        Device(did="blt.3.abc", name="门窗传感器", state=DeviceState.ONLINE,
+               raw={"display_name": "门窗传感器", "localip": "192.168.1.99"}),
         Device(did="d10", name="门锁", state=DeviceState.ONLINE,
                raw={"display_name": "门锁"}),
     ]
@@ -268,5 +280,6 @@ def test_lan_ip_column_follows_toggle(web):
     html2 = client.get("/devices?tab=devices").data.decode("utf-8")
     assert "<th>IP</th>" in html2
     assert "192.168.1.20" in html2
-    # 没有 IP 的设备不能凭空造一个值
+    # 蓝牙设备的 localip 是网关地址，不显示；没有 IP 的设备也不能凭空造值
+    assert "192.168.1.99" not in html2
     assert html2.count("192.168.1.20") == 1

@@ -12,6 +12,7 @@ def test_mask_device_hides_sensitive_fields():
         "uid": 987654,
         "mac": "aa:bb:cc:dd:ee:ff",
         "localip": "192.168.1.20",
+        "internet_ip": "203.0.113.9",
         "room_name": "客厅",
         "extra": {"fw_version": "1.0.5", "token": "nested"},
     }
@@ -21,7 +22,7 @@ def test_mask_device_hides_sensitive_fields():
     assert masked["did"] == "123"
     assert masked["room_name"] == "客厅"
     assert masked["extra"]["fw_version"] == "1.0.5"
-    for key in ("token", "uid", "mac", "localip"):
+    for key in ("token", "uid", "mac", "localip", "internet_ip"):
         assert masked[key] == "***"
     assert masked["extra"]["token"] == "***"
     # 不能修改原对象：检测流程还要用原始 raw

@@ -175,6 +175,9 @@ class ProfileResolver:
         for dev in devices:
             profile, how = self._resolve_indexed(dev, profiles, by_did, by_name)
             if profile is None:
+                # 没有档案也要显示房间：分组是设备属性，不依赖是否已关联
+                if has_room:
+                    dev.raw["group"] = str(dev.room or "").strip()
                 report.append({
                     "did": dev.did, "name": dev.name, "match": how,
                     "profile_key": None, "ignored": False,
