@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% block title %}通知设置 · mi-notifier{% endblock %}
+{% block content %}
+<h1>通知与检测设置</h1>
+{% if message %}<div class="msg ok">{{ message }}</div>{% endif %}
+<div class="msg info">
+  本页保存的设置存在数据库里，<b>优先于 config.yaml</b>；检测周期（<code>cron</code> / <code>interval_minutes</code>）只认 config.yaml，
+  改完执行 <code>docker compose restart mi-notifier</code> 生效。
+</div>
+
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<div class="card">
+  <h2>Bark 推送</h2>
+  <label><input type="checkbox" name="bark_enabled" {{ 'checked' if cfg.notify.bark.enabled }} style="width:auto"> 启用 Bark 推送</label>
+  <label>Bark Server（自建填自建地址，末尾不要斜杠）</label>
+  <input name="bark_server" value="{{ cfg.notify.bark.server }}">
+  <label>Bark Key（不回显，留空表示保持原值）</label>
+  <input name="bark_key" type="password" autocomplete="off"
+         placeholder="{{ '已配置，留空保持不变' if cfg.notify.bark.key else '设备 key' }}">
+  <label>分组</label>
+  <input name="bark_group" value="{{ cfg.notify.bark.group }}">
+  <div class="row" style="margin-top:14px">
+    <button type="button" class="btn ghost" id="test-bark">发送测试通知</button>
+    <span class="muted">用已保存的配置发送；改了 key 请先保存再测</span>
+  </div>
+  <div id="test-msg"></div>
+</div>
+
+<div class="card">
+  <h2>Home Assistant 通知（备用通道）</h2>
+  {% set hant = (cfg.notify.get('home_assistant') or {}) %}
+  <label><input type="checkbox" name="ha_notify_enabled" {{ 'checked' if hant.get('enabled') }} style="width:auto"> 启用 HA 通知</label>
+  <label>通知服务名（如 mobile_app_iphone，带 notify. 前缀也可）</label>
+  <input name="ha_notify_service" value="{{ hant.get('service') or '' }}" placeholder="mobile_app_iphone">
+  <div class="muted" style="margin-top:10px;line-height:1.7">
+    复用「数据源」页里填的 HA 地址与长期令牌，调用 <code>/api/services/notify/&lt;服务&gt;</code>。
+    Bark 是主通道、HA 是备用通道，两条都会发，任一成功即视为已送达。<br>
+    前提：NAS 上已部署 HA，且已在 HA 里配置可用的通知服务（如手机 App 集成）。
+  </div>
+</div>
+
+<div class="card">
+  <h2>检测判定</h2>
+  <label>连续离线次数阈值（达到才告警）</label>
+  <input name="offline_threshold" type="number" min="1" value="{{ cfg.detection.offline_threshold }}">
+  <label>恢复后冷却期（分钟，期间再次离线不重复告警；0 关闭）</label>
+  <input name="recovery_cooldown_minutes" type="number" min="0" max="1440"
+         value="{{ cfg.detection.recovery_cooldown_minutes|default(30) }}">
+  <label>云端故障离线比例阈值（0-1，超过则抑制逐台告警）</label>
+  <input name="cloud_failure_ratio" type="number" step="0.05" min="0.1" max="1" value="{{ cfg.detection.cloud_failure_ratio }}">
+  <label>启用云端故障抑制的最少设备数</label>
+  <input name="cloud_failure_min_devices" type="number" min="1" value="{{ cfg.detection.cloud_failure_min_devices }}">
+  <label style="margin-top:16px"><input type="checkbox" name="suppress_gateway_children" {{ 'checked' if cfg.detection.get('suppress_gateway_children', true) }} style="width:auto"> 网关离线时合并其下子设备的告警</label>
+  <div class="muted" style="line-height:1.7">
+    开启后网关掉线只推一条通知（正文注明影响了 N 台子设备），不再逐台刷屏；
+    子设备的离线计数在网关恢复后重新累计，不会吞掉真实故障。
+    各数据源的父子关系字段语义不一致时，可以关掉它回到逐台告警。
+  </div>
+</div>
+
+<div class="card">
+  <h2>检测周期</h2>
+  <div class="muted" style="margin-bottom:10px">
+    当前生效：<b>{{ schedule_text or '未知' }}</b>
+    {% if schedule_raw and schedule_raw != schedule_text %}
+    <code style="font-size:12px;margin-left:6px">{{ schedule_raw }}</code>
+    {% endif %}
+  </div>
+  {% if env_schedule %}
+  <div class="msg info" style="margin:0 0 10px;line-height:1.7">
+    环境变量正在覆盖配置文件：
+    {% for k, v in env_schedule.items() %}<code>{{ k }}={{ v }}</code>{% if not loop.last %}、{% endif %}{% endfor %}。
+    本页保存的值优先于它；想改用 config.yaml，请把这行从 .env 里删掉。
+  </div>
+  {% endif %}
+  <label>检测间隔（分钟，留空 = 使用 config.yaml 里的 cron / 间隔）</label>
+  <input name="check_interval_minutes" type="number" min="1" max="1440"
+         value="{{ cfg.detection.interval_minutes or '' }}" placeholder="例如 30">
+  <div class="muted" style="margin-top:8px;line-height:1.7">
+    保存后立即生效，不需要重启容器。留空保存会清除这里的覆盖值，回到 config.yaml 的设置。<br>
+    别低于 1 分钟：米家云有频控，建议 5 分钟以上。
+  </div>
+</div>
+
+<div class="card">
+  <h2>耗材与电池</h2>
+  {% set cons = (cfg.notify.get('consumable') or {}) %}
+  <label><input type="checkbox" name="consumable_enabled" {{ 'checked' if cons.get('enabled', true) }} style="width:auto"> 每天检查一次耗材/电池余量</label>
+  <label>剩余百分比阈值（低于该值就提醒）</label>
+  <input name="consumable_threshold" type="number" min="1" max="100"
+         value="{{ cons.get('threshold', 20) }}">
+  <div class="muted" style="margin-top:10px;line-height:1.7">
+    仅对米家云数据源生效，每天 09:00 拉取一次（该接口按家庭遍历，米家有频控，不能跟检测同频）。<br>
+    米家已标记为「不足 / 耗尽」的耗材无论百分比多少都会提醒；同一天同一批耗材只提醒一次，重启不会重复推送。
+  </div>
+</div>
+
+<div class="card">
+  <h2>界面显示</h2>
+  {% set ui = (cfg.get('ui') or {}) %}
+  <label><input type="checkbox" name="show_lan_ip" {{ 'checked' if ui.get('show_lan_ip') }} style="width:auto"> 在设备列表显示局域网 IP</label>
+  <div class="muted" style="margin-top:8px;line-height:1.7">
+    仅 Web 页面显示，<b>不写入报告、通知与历史记录</b>；设备没有局域网 IP 时留空。
+  </div>
+</div>
+
+<div class="card">
+  <h2>心跳</h2>
+  <label><input type="checkbox" name="heartbeat_enabled" {{ 'checked' if cfg.heartbeat.enabled }} style="width:auto"> 启用低频心跳（证明服务存活）</label>
+  <label>心跳间隔（小时）</label>
+  <input name="heartbeat_hours" type="number" step="1" min="1" value="{{ cfg.heartbeat.interval_hours }}">
+  {% set dm = (cfg.notify.get('deadman') or {}) %}
+  <label style="margin-top:16px">外部存活监控地址（留空关闭）</label>
+  <input name="deadman_url" value="{{ dm.get('url') or '' }}" placeholder="https://hc-ping.com/xxxxxxxx">
+  <div class="muted" style="margin-top:8px;line-height:1.7">
+    每轮检测后 GET 一次该地址，检测失败时 GET <code>&lt;地址&gt;/fail</code>。
+    适合 healthchecks.io 这类"收不到 ping 就报警"的服务——它能发现整台 NAS 已经不在，
+    而 Bark 与 HA 通知都做不到（它们自己也要靠这台机器发请求）。
+  </div>
+</div>
+
+<div><button type="submit" class="btn">保存设置</button></div>
+</form>
+{% endblock %}
+
+{% block script %}
+<script>
+document.getElementById('test-bark').addEventListener('click', function(){
+  const btn=this;
+  btn.dataset.busyText=btn.textContent;
+  btn.disabled=true; btn.textContent='发送中…';
+  post('/api/notify/test', new FormData(), j=>{
+    btn.disabled=false; btn.textContent=btn.dataset.busyText;
+    const d=document.createElement('div');
+    d.className='msg '+(j.ok?'ok':'err');
+    // 失败原因来自 Bark 响应体，按纯文本插入
+    d.textContent=j.message||(j.ok?'已发送':'发送失败');
+    document.getElementById('test-msg').replaceChildren(d);
+  });
+});
+</script>
+{% endblock %}

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env
+data/*
+!data/.gitkeep
+config/config.yaml
+.codegraph/
+.workbuddy/
+.vscode/
+.pytest_cache/
+*.tar

@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{ csrf_token() }}">
+<title>{% block title %}mi-notifier{% endblock %}</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --fg:#1f2329; --muted:#646a73; --line:#e5e6eb;
+          --brand:#3370ff; --ok:#0a9e5c; --warn:#d4650a; --err:#d92b2b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:var(--fg); font-size:14px; }
+  .top { background:#fff; border-bottom:1px solid var(--line); padding:0 24px;
+         display:flex; align-items:center; gap:24px; height:56px; position:sticky; top:0; z-index:5; }
+  .brand { font-weight:600; font-size:16px; color:var(--brand); }
+  .nav a { color:var(--muted); text-decoration:none; margin-right:18px; padding:18px 0; }
+  .nav a.active, .nav a:hover { color:var(--brand); }
+  .spacer { flex:1; }
+  .user { color:var(--muted); font-size:13px; }
+  .wrap { max-width:1080px; margin:24px auto; padding:0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px;
+          padding:20px; margin-bottom:18px; }
+  h1 { font-size:20px; margin:0 0 16px; }
+  h2 { font-size:16px; margin:0 0 12px; }
+  .muted { color:var(--muted); }
+  table { width:100%; border-collapse:collapse; }
+  th,td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--line); font-size:13px; }
+  th { color:var(--muted); font-weight:500; }
+  .tag { display:inline-block; padding:2px 8px; border-radius:10px; font-size:12px; }
+  .t-online { background:#e6f7ee; color:var(--ok); }
+  .t-offline { background:#fdecec; color:var(--err); }
+  .t-unknown { background:#f2f3f5; color:var(--muted); }
+  .t-tag { background:#eef3ff; color:var(--brand); }
+  .btn { display:inline-block; background:var(--brand); color:#fff; border:0; border-radius:6px;
+         padding:8px 16px; font-size:13px; cursor:pointer; text-decoration:none; }
+  .btn:hover { opacity:.9; }
+  .btn.ghost { background:#fff; color:var(--brand); border:1px solid var(--brand); }
+  .btn.sm { padding:4px 10px; font-size:12px; }
+  .btn.danger { background:#fff; color:var(--err); border:1px solid var(--err); }
+  .linkbtn { background:none; border:0; padding:0; color:var(--muted);
+             font-size:13px; text-decoration:underline; cursor:pointer; font-family:inherit; }
+  input,select { border:1px solid var(--line); border-radius:6px; padding:8px 10px; font-size:13px;
+                 width:100%; max-width:320px; font-family:inherit; }
+  label { display:block; margin:12px 0 6px; font-size:13px; }
+  .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:14px; }
+  .stat { font-size:26px; font-weight:600; }
+  .msg { padding:10px 14px; border-radius:6px; margin-bottom:14px; }
+  .msg.ok { background:#e6f7ee; color:var(--ok); }
+  .msg.err { background:#fdecec; color:var(--err); }
+  .msg.info { background:#eef3ff; color:var(--brand); }
+  .qr { width:220px; height:220px; border:1px solid var(--line); }
+  pre { white-space:pre-wrap; word-break:break-word; font-size:13px; line-height:1.7; }
+  /* 内联 SVG 折线：宽度自适应，高度固定；preserveAspectRatio=none 时靠
+     vector-effect 保持线宽不被横向拉伸 */
+  .spark { width:100%; height:96px; display:block; margin-top:12px; }
+  .pager { display:flex; gap:10px; align-items:center; margin-top:14px; }
+  .pager a, .pager span { font-size:13px; }
+  .filters { display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; }
+  .filters label { margin:0 0 4px; }
+  .filters input, .filters select { max-width:200px; }
+</style>
+{% block style %}{% endblock %}
+</head>
+<body>
+<div class="top">
+  <div class="brand">mi-notifier</div>
+  <div class="nav">
+    <a href="{{ url_for('index') }}" class="{{ 'active' if request.endpoint=='index' else '' }}">概览</a>
+    <a href="{{ url_for('devices') }}" class="{{ 'active' if request.endpoint=='devices' else '' }}">设备配置</a>
+    <a href="{{ url_for('datasource') }}" class="{{ 'active' if request.endpoint=='datasource' else '' }}">数据源</a>
+    <a href="{{ url_for('login_mijia') }}" class="{{ 'active' if request.endpoint=='login_mijia' else '' }}">扫码登录</a>
+    <a href="{{ url_for('notify') }}" class="{{ 'active' if request.endpoint=='notify' else '' }}">通知设置</a>
+    <a href="{{ url_for('history') }}" class="{{ 'active' if request.endpoint=='history' else '' }}">事件历史</a>
+    <a href="{{ url_for('report') }}" class="{{ 'active' if request.endpoint=='report' else '' }}">报告</a>
+    <a href="{{ url_for('account') }}" class="{{ 'active' if request.endpoint=='account' else '' }}">账号</a>
+  </div>
+  <div class="spacer"></div>
+  <div class="user">{{ user }} ·
+    <form method="post" action="{{ url_for('logout') }}" style="margin:0;display:inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button type="submit" class="linkbtn">退出</button>
+    </form>
+  </div>
+</div>
+<div class="wrap">
+{% block content %}{% endblock %}
+</div>
+<script>
+// 所有 fetch POST 自动携带 CSRF Token（服务端校验，见 app.py before_request）
+function post(url, data, cb) {
+  const t=document.querySelector('meta[name="csrf-token"]');
+  return fetch(url, {method:'POST', body:data,
+    headers: t ? {'X-CSRF-Token': t.content} : {}})
+    .then(r=>{
+      // 会话过期时后端对接口返回 401（页面才走 302）。直接回登录页并说明原因，
+      // 不要落到下面的通用错误分支——那会让用户以为服务挂了。
+      if(r.status===401){
+        location.href='/login?expired=1';
+        throw new Error('need-login');
+      }
+      // 失败响应体里通常带 {ok:false,message:"具体原因"}（例如 Bark 的 HTTP 400），
+      // 读出来交给 cb 展示，比统一提示"请求失败"有用得多。
+      return r.json().catch(()=>null).then(j=>{
+        if(j && typeof j==='object'){
+          if(j.ok===undefined) j.ok=r.ok;
+          return j;
+        }
+        return {ok:false, message:'服务返回 HTTP '+r.status+'，请查看容器日志'};
+      });
+    })
+    .then(j=>{ cb(j); })
+    .catch(e=>{
+      if(String(e && e.message)==='need-login') return;  // 正在跳登录页，不必再报错
+      // 网络中断 / 非 JSON 响应（如 500）也必须把界面恢复，
+      // 否则「立即检测」这类先禁用按钮的操作会永久卡在"检测中…"。
+      console.error('请求失败', e);
+      document.querySelectorAll('button:disabled').forEach(b=>{
+        if(b.dataset.busyText) b.textContent=b.dataset.busyText;
+        b.disabled=false;
+      });
+      const box=document.getElementById('run-msg') || document.getElementById('form-msg')
+             || document.getElementById('login-msg');
+      if(box){
+        const d=document.createElement('div');
+        d.className='msg err'; d.textContent='请求失败，请检查网络或服务状态后重试';
+        box.replaceChildren(d);
+      }
+    });
+}
+function form(obj){ const d=new FormData(); for(const k in obj) d.append(k,obj[k]); return d; }
+</script>
+{% block script %}{% endblock %}
+</body>
+</html>

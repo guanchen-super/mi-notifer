@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}数据源 · mi-notifier{% endblock %}
+{% block content %}
+<h1>数据源</h1>
+{% if error %}<div class="msg err">{{ error }}</div>{% endif %}
+{% if message %}<div class="msg ok">{{ message }}</div>{% endif %}
+
+<div class="card">
+  <h2>切换数据源</h2>
+  <div class="msg info">切换后配置自动沿用：设备档案按名称匹配，忽略/别名/分组/阈值/静音不会丢失。下一次检测起生效，无需重启容器。</div>
+  <form method="post" id="ds-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>数据源</label>
+    <select name="provider">
+      <option value="mijia_cloud" {{ 'selected' if active=='mijia_cloud' }}>米家云 API（社区，扫码登录，覆盖全部设备）</option>
+      <option value="home_assistant" {{ 'selected' if active=='home_assistant' }}>Home Assistant（需已部署并接入米家集成）</option>
+    </select>
+    <div id="ha-fields" style="{{ 'display:none' if active!='home_assistant' }}">
+      <label>HA 地址</label>
+      <input name="ha_url" value="{{ cfg.provider.home_assistant.url }}" placeholder="http://192.168.1.10:8123">
+      <label>HA 长期访问令牌（留空表示不修改）</label>
+      <input name="ha_token" type="password" placeholder="留空保持原值">
+      <label style="margin-top:10px;font-weight:normal">
+        <input type="checkbox" name="ha_clear" style="width:auto"> 清空已保存的地址与令牌
+      </label>
+    </div>
+    <div style="margin-top:16px">
+      <button type="submit" class="btn">切换并保存</button>
+      <button type="button" class="btn ghost" id="test-ds">测试连接</button>
+    </div>
+    <div id="test-msg"></div>
+  </form>
+</div>
+{% endblock %}
+
+{% block script %}
+<script>
+document.querySelector('select[name=provider]').addEventListener('change',e=>{
+  document.getElementById('ha-fields').style.display = e.target.value==='home_assistant'?'block':'none';
+});
+document.getElementById('test-ds').addEventListener('click',function(){
+  const btn=this;
+  btn.dataset.busyText=btn.textContent;
+  btn.disabled=true; btn.textContent='测试中…';
+  // 必须按 id 取表单：导航栏的"退出"也是个 form，按标签名取会先命中它，
+  // 导致 provider 根本没发出去，后端回"未知数据源"。
+  const f=document.getElementById('ds-form');
+  const d=new FormData();
+  ['provider','ha_url','ha_token','ha_clear'].forEach(function(n){
+    const el=f.querySelector('[name='+n+']');
+    if(!el) return;
+    if(el.type==='checkbox'){ if(el.checked) d.append(n,'on'); }
+    else if(el.value) d.append(n, el.value);
+  });
+  post('/api/datasource/test', d, function(j){
+    btn.disabled=false; btn.textContent=btn.dataset.busyText;
+    const box=document.getElementById('test-msg');
+    const el=document.createElement('div');
+    el.className='msg '+(j.ok?'ok':'err');
+    el.textContent=j.message||(j.ok?'连接成功':'连接失败');
+    box.replaceChildren(el);
+  });
+});
+</script>
+{% endblock %}

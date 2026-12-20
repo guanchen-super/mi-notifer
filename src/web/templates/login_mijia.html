@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block title %}扫码登录 · mi-notifier{% endblock %}
+{% block content %}
+<h1>扫码登录</h1>
+<div class="msg info">仅米家云数据源需要。二维码由米家云生成，用米家 App 扫描即可；token 有效期约一个月，快到期时可先尝试免扫码刷新。</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>认证状态</h2>
+    <div id="token-info">
+      {% if status.has_token %}
+        <div>已登录{% if status.expire_at %}，到期 {{ status.expire_at }}{% endif %}</div>
+        {% if status.days_left is not none %}
+        <div style="margin-top:6px" class="{% if status.days_left<=7 %}tag t-offline{% else %}muted{% endif %}">
+          剩余 {{ status.days_left }} 天
+        </div>
+        {% endif %}
+      {% else %}<div class="tag t-offline">未登录</div>{% endif %}
+    </div>
+    <div class="row" style="margin-top:16px">
+      <button class="btn" onclick="startLogin()">生成二维码</button>
+      <button class="btn ghost" onclick="refreshToken()">免扫码刷新 token</button>
+    </div>
+  </div>
+  <div class="card" style="text-align:center">
+    <h2>二维码</h2>
+    <div id="qr-box">
+      {% if status.qr_image %}<img class="qr" src="{{ status.qr_image }}" alt="登录二维码">
+      {% else %}<div class="muted" style="padding:80px 0">点击「生成二维码」</div>{% endif %}
+    </div>
+    <div id="login-msg" class="muted" style="margin-top:10px">{{ status.message }}</div>
+  </div>
+</div>
+{% endblock %}
+
+{% block script %}
+<script>
+// 二维码来自米家云 API（外部数据），只能通过 DOM 属性赋值，
+// 绝不可拼进 innerHTML 字符串（否则 " onerror=" 可逃逸成事件属性触发 XSS）。
+function showQr(src){
+  const box=document.getElementById('qr-box');
+  box.replaceChildren();
+  if(!src){
+    const tip=document.createElement('div');
+    tip.className='muted'; tip.style.padding='80px 0'; tip.textContent='点击「生成二维码」';
+    box.appendChild(tip);
+    return;
+  }
+  const img=document.createElement('img');
+  img.className='qr'; img.alt='登录二维码'; img.src=src;  // src 作为属性赋值，不解析 HTML
+  box.appendChild(img);
+}
+let polling=null, fails=0;
+function startPolling(){
+  fails=0;
+  if(!polling) polling=setInterval(checkStatus,1500);
+}
+function stopPolling(){
+  if(polling){ clearInterval(polling); polling=null; }
+}
+function startLogin(){
+  post('/api/login/start',new FormData(),j=>{
+    document.getElementById('login-msg').textContent=j.message||'';
+    // 无论成功还是"已有会话/启动失败"，都同步二维码区域，
+    // 否则服务端已清空时页面还留着上一次失效的码。
+    showQr(j.qr_image || null);
+    startPolling();
+  });
+}
+function checkStatus(){
+  fetch('/api/login/status',{credentials:'same-origin'}).then(r=>{
+    // 会话过期时这里返回 401 + {need_login:true}：不处理就会每 1.5s 打一次
+    // 401 永不停止，日志被刷屏，用户也只看到"登录已失效"而页面不动。
+    if(r.status===401){ stopPolling(); location.href='/login'; return null; }
+    return r.json();
+  }).then(j=>{
+    if(!j) return;
+    fails=0;
+    document.getElementById('login-msg').textContent=j.message||'';
+    const shown=document.querySelector('#qr-box img');
+    if(j.qr_image){
+      if(!shown || shown.src!==j.qr_image) showQr(j.qr_image);
+    } else if(shown){
+      showQr(null);  // 服务端已清空：撤掉失效二维码，不刷新则一直误导用户扫码
+    }
+    if(j.state==='success'||j.state==='failed'){
+      stopPolling();
+      if(j.state==='success') setTimeout(()=>location.reload(),1200);
+    }
+  }).catch(()=>{
+    // 偶发抖动继续轮询；连续失败（服务重启/网络断）就停下，别无限重试
+    if(++fails>=5){
+      stopPolling();
+      document.getElementById('login-msg').textContent='状态查询失败，请刷新页面重试';
+    }
+  });
+}
+function refreshToken(){
+  post('/api/login/refresh',new FormData(),j=>{
+    alert(j.message); if(j.refreshed) location.reload();
+  });
+}
+checkStatus();
+// 刷新页面时服务端可能已经有待扫的二维码（扫码扫到一半刷新很常见）：
+// 此时必须继续轮询，否则状态永远停在这一刻，扫完了页面也不动。
+{% if status.qr_image %}startPolling();{% endif %}
+</script>
+{% endblock %}

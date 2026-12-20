@@ -1,0 +1,520 @@
+{% extends "base.html" %}
+{% block title %}设备配置 · mi-notifier{% endblock %}
+
+{% block style %}
+<style>
+  .tabs { display:flex; gap:4px; border-bottom:1px solid var(--line); margin:0 0 18px; }
+  .tab { padding:9px 14px; color:var(--muted); text-decoration:none; font-size:14px;
+         border-bottom:2px solid transparent; margin-bottom:-1px; }
+  .tab:hover { color:var(--brand); }
+  .tab.active { color:var(--brand); border-bottom-color:var(--brand); font-weight:600; }
+  .tab .count { color:var(--muted); font-weight:400; font-size:12px; margin-left:5px; }
+  .sel-bar { display:flex; align-items:center; justify-content:space-between; gap:12px;
+             flex-wrap:wrap; margin:12px 0 8px; }
+  .table-scroll { overflow-x:auto; }
+  .table-scroll table { min-width:660px; }
+  dialog { border:0; border-radius:12px; padding:0; color:var(--fg);
+           width:min(560px, calc(100vw - 32px)); max-height:calc(100vh - 64px);
+           box-shadow:0 24px 60px rgba(15,23,42,.28); }
+  dialog::backdrop { background:rgba(15,23,42,.38); }
+  .dlg-head { display:flex; align-items:center; justify-content:space-between;
+              padding:16px 20px 0; }
+  .dlg-head h2 { margin:0; font-size:16px; }
+  .dlg-close { background:none; border:0; font-size:22px; line-height:1; padding:4px 6px;
+               color:var(--muted); cursor:pointer; }
+  .dlg-close:hover { color:var(--fg); }
+  .dlg-body { padding:4px 20px 8px; overflow:auto; max-height:calc(100vh - 230px); }
+  .dlg-body .muted { line-height:1.7; }
+  .dlg-foot { display:flex; gap:10px; flex-wrap:wrap; padding:14px 20px 18px;
+              border-top:1px solid var(--line); margin-top:12px; }
+  .dlg-msg { padding:0 20px; }
+  .dlg-body input[readonly] { background:#f5f6f7; color:var(--muted); }
+  .tri { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .tri input[type=checkbox] { width:auto; }
+  .form-grid { display:grid; grid-template-columns:1fr 1fr; gap:0 14px; }
+  .form-grid label { margin-top:12px; }
+  .form-grid input, .form-grid select { max-width:none; }
+  @media (max-width: 520px) { .form-grid { grid-template-columns:1fr; } }
+</style>
+{% endblock %}
+
+{% block content %}
+<h1>设备配置</h1>
+{% if error %}<div class="msg err">{{ error }}</div>{% endif %}
+<div id="flash"></div>
+<div class="msg info">配置存在「设备档案」中，按设备名匹配，切换数据源后自动沿用，无需重新配置。名称对不上的设备可先「一键关联待关联」。</div>
+
+<div class="tabs">
+  <a class="tab {{ 'active' if tab == 'devices' }}" href="{{ url_for('devices', tab='devices') }}">设备列表<span class="count">{{ devices|length }}</span></a>
+  <a class="tab {{ 'active' if tab == 'profiles' }}" href="{{ url_for('devices', tab='profiles') }}">已有档案<span class="count">{{ profiles|length }}</span></a>
+</div>
+
+{% if tab == 'devices' %}
+<div class="card" id="devices-pane">
+  <div class="row" style="justify-content:space-between;margin-bottom:6px">
+    <h2 style="margin:0">设备列表（当前数据源：{{ active }}）
+      <a class="btn sm ghost" href="/devices?refresh=1&amp;tab=devices" style="margin-left:10px">立即刷新</a>
+      <button type="button" class="btn sm ghost" id="auto-link" style="margin-left:6px">一键关联待关联</button>
+    </h2>
+  </div>
+  <div class="muted" style="margin-bottom:6px">列表来自最近一次检测结果；点「立即刷新」才会请求数据源。「一键关联」会为待关联设备按名称建档案并关联。</div>
+  <div class="msg info" style="margin:10px 0 0">
+    {% if rooms_available %}
+    分组取自云端房间（米家「房间管理」），随每次检测刷新，页面上不能修改。
+    {% else %}
+    当前数据源没有返回房间信息，分组可手动设置（在「配置」弹窗里）。
+    {% endif %}
+  </div>
+  <div id="link-msg"></div>
+
+  <div class="sel-bar">
+    <span class="muted">勾选后可批量设置{% if not rooms_available %}分组、{% endif %}阈值、忽略、静音与临时静音（只改你填写的项）</span>
+    <span class="row" style="gap:10px;align-items:center">
+      <span class="muted" id="sel-count">未选择</span>
+      <button type="button" class="btn sm" id="batch-btn" disabled>批量配置</button>
+    </span>
+  </div>
+
+  <div class="table-scroll">
+  <table>
+    <tr>
+      <th style="width:36px"><input type="checkbox" id="sel-all" aria-label="全选"></th>
+      <th>设备</th><th>分组</th><th>型号</th>{% if show_lan_ip %}<th>IP</th>{% endif %}<th>状态</th><th>匹配</th><th>操作</th>
+    </tr>
+    {% for d in devices %}
+    {% set m = match_report|selectattr('did','equalto',d.did)|first %}
+    {% set name = d.raw.get('display_name') or d.name %}
+    <tr>
+      <td>
+        {% if m and m.profile_key %}
+        <input type="checkbox" class="row-sel" value="{{ m.profile_key }}" aria-label="选择 {{ name }}">
+        {% else %}
+        <span class="muted" title="待关联设备还没有档案，勾选后也无处保存">-</span>
+        {% endif %}
+      </td>
+      <td>{{ name }}</td>
+      <td>{{ d.raw.get('group') or '-' }}</td>
+      <td>
+        {# 固件/信号只在数据源真的返回时才作为悬停提示，不占列宽 #}
+        {% set extra = d.raw.get('extra') if d.raw.get('extra') is mapping else {} %}
+        {% set fw = (extra.get('fw_version') if extra else '') or d.raw.get('fw_version') or '' %}
+        {% set rssi = d.raw.get('rssi') %}
+        {% set tips = [] %}
+        {% if fw %}{% set _ = tips.append('固件 ' ~ fw) %}{% endif %}
+        {% if rssi is not none %}{% set _ = tips.append('信号 ' ~ rssi ~ ' dBm') %}{% endif %}
+        <span {% if tips %}title="{{ tips|join(' · ') }}"{% endif %}>{{ d.model or '-' }}</span>
+      </td>
+      {% if show_lan_ip %}
+      {# 蓝牙设备的 localip 实际是网关地址，显示出来会误导 #}
+      <td class="muted">{% if not d.did.startswith('blt.') %}{{ d.raw.get('localip') or d.raw.get('local_ip') or '' }}{% endif %}</td>
+      {% endif %}
+      <td>
+        {% if d.state.value=='online' %}<span class="tag t-online">在线</span>
+        {% elif d.state.value=='offline' %}<span class="tag t-offline">离线</span>
+        {% else %}<span class="tag t-unknown">未知</span>{% endif %}
+      </td>
+      <td>
+        {% if m and m.match=='unmatched' %}<span class="tag t-offline">待关联</span>
+        {% elif m %}<span class="tag t-tag">{{ m.match }}</span>{% else %}-{% endif %}
+      </td>
+      <td>
+        {% if m and m.profile_key %}
+        <button type="button" class="btn sm ghost btn-config"
+                data-key="{{ m.profile_key }}" data-did="{{ d.did }}" data-name="{{ name }}">配置</button>
+        {% else %}
+        <button type="button" class="btn sm ghost btn-config"
+                data-key="" data-did="{{ d.did }}" data-name="{{ name }}">建档案</button>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+  {% if not devices %}<div class="muted">没有检测到设备，请检查数据源配置。</div>{% endif %}
+</div>
+{% else %}
+<div class="card" id="profiles-pane">
+  <div class="row" style="justify-content:space-between;margin-bottom:10px">
+    <h2 style="margin:0">已有档案</h2>
+    <button type="button" class="btn sm" id="new-profile">新建档案</button>
+  </div>
+  <div class="muted" style="margin-bottom:10px">
+    档案按规范化设备名匹配，与数据源 ID 无关。一台设备可能有多个来源（如 HA 的多个实体），
+    所以档案数和设备数不一定相同；「关联设备」列是当前手动关联的数量。
+  </div>
+  {% if profiles %}
+  <div class="table-scroll">
+  <table>
+    <tr><th>标识</th><th>显示名</th><th>分组</th><th>阈值</th><th>关联设备</th><th>标记</th><th>操作</th></tr>
+    {% for p in profiles %}
+    <tr>
+      <td><code>{{ p.canonical_key }}</code></td>
+      <td>{{ p.display_name }}</td>
+      <td>{{ p.group or '-' }}</td>
+      <td>{{ p.offline_threshold or '全局' }}</td>
+      <td>{{ alias_counts.get(p.canonical_key, 0) or '-' }}</td>
+      <td>
+        {% if p.ignored %}<span class="tag t-offline">忽略</span>{% endif %}
+        {% if p.muted %}<span class="tag t-unknown">静音</span>{% endif %}
+        {% if p.muted_until %}<span class="tag t-tag">临时静音至 {{ p.muted_until.replace('T',' ')[:16] }}</span>{% endif %}
+      </td>
+      <td><button type="button" class="btn sm ghost btn-edit" data-key="{{ p.canonical_key }}">编辑</button></td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+  {% else %}
+  <div class="muted">还没有档案。可以点「新建档案」，或在设备列表里对某台设备点「配置」。</div>
+  {% endif %}
+</div>
+{% endif %}
+
+{# ---------- 配置弹窗（两个页签共用） ---------- #}
+<dialog id="dlg-profile" aria-labelledby="dlg-title">
+  <div class="dlg-head">
+    <h2 id="dlg-title">编辑设备档案</h2>
+    <button type="button" class="dlg-close" data-close aria-label="关闭">×</button>
+  </div>
+  <form id="profile-form">
+    <div class="dlg-body">
+      <input type="hidden" name="did" id="f-did">
+      <div id="key-block">
+        <label>档案标识（规范化名称，作为跨数据源主键）</label>
+        <input name="key" id="f-key">
+        <div class="muted" id="key-hint" style="font-size:12px;margin-top:4px"></div>
+      </div>
+      <div class="form-grid">
+        <div>
+          <label>显示名称（别名）</label>
+          <input name="display_name" id="f-display">
+        </div>
+        {% if not rooms_available %}
+        <div>
+          <label>分组（数据源没有房间信息，可手动设置）</label>
+          <input name="group" id="f-group" placeholder="例如：客厅">
+        </div>
+        {% endif %}
+        <div>
+          <label>单设备离线阈值（留空用全局）</label>
+          <input name="offline_threshold" id="f-threshold" type="number" min="1">
+        </div>
+        <div>
+          <label>原始名称（用于匹配参考）</label>
+          <input name="raw_name" id="f-raw">
+        </div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <label style="margin:0"><input type="checkbox" name="ignored" id="f-ignored" style="width:auto"> 忽略此设备</label>
+        <label style="margin:0"><input type="checkbox" name="muted" id="f-muted" style="width:auto"> 静音告警</label>
+      </div>
+      <label>临时静音（维护窗口，到期自动恢复）</label>
+      <select name="mute_minutes" id="f-mute">
+        <option value="">保持原值</option>
+        <option value="0">取消临时静音</option>
+        <option value="60">静音 1 小时</option>
+        <option value="240">静音 4 小时</option>
+        <option value="1440">静音 1 天</option>
+      </select>
+      <div class="muted" id="f-mute-hint" style="font-size:12px;margin-top:4px"></div>
+    </div>
+  </form>
+  <div class="dlg-msg" id="form-msg"></div>
+  <div class="dlg-foot">
+    <button type="button" class="btn" id="btn-save">保存档案</button>
+    <button type="button" class="btn ghost" id="btn-new">按设备名新建并关联</button>
+    <button type="button" class="btn danger" id="btn-del">删除档案</button>
+    <button type="button" class="btn ghost" data-close style="margin-left:auto">取消</button>
+  </div>
+</dialog>
+
+{# ---------- 批量配置弹窗 ---------- #}
+<dialog id="dlg-batch" aria-labelledby="batch-title">
+  <div class="dlg-head">
+    <h2 id="batch-title">批量配置</h2>
+    <button type="button" class="dlg-close" data-close aria-label="关闭">×</button>
+  </div>
+  <div class="dlg-body">
+    <div class="muted" style="font-size:13px">
+      将对 <b id="batch-count">0 台设备</b> 生效。只修改你填写的项，留空或「不修改」的字段保持原值；
+      批量操作没有撤销，请确认选择范围。
+    </div>
+    {% if not rooms_available %}
+    <label>分组</label>
+    <div class="tri">
+      <input id="b-group" placeholder="留空不修改" style="max-width:200px">
+      <label style="margin:0;font-size:13px"><input type="checkbox" id="b-group-clear"> 清空分组</label>
+    </div>
+    {% endif %}
+    <label>单设备离线阈值</label>
+    <div class="tri">
+      <input id="b-threshold" type="number" min="1" placeholder="留空不修改" style="max-width:200px">
+      <label style="margin:0;font-size:13px"><input type="checkbox" id="b-threshold-clear"> 清除，改用全局阈值</label>
+    </div>
+    <label>忽略设备</label>
+    <select id="b-ignored">
+      <option value="keep">不修改</option>
+      <option value="on">忽略（不再检测）</option>
+      <option value="off">取消忽略</option>
+    </select>
+    <label>静音告警</label>
+    <select id="b-muted">
+      <option value="keep">不修改</option>
+      <option value="on">静音</option>
+      <option value="off">取消静音</option>
+    </select>
+    <label>临时静音</label>
+    <select id="b-mute">
+      <option value="">不修改</option>
+      <option value="0">取消临时静音</option>
+      <option value="60">静音 1 小时</option>
+      <option value="240">静音 4 小时</option>
+      <option value="1440">静音 1 天</option>
+    </select>
+  </div>
+  <div class="dlg-msg" id="batch-msg"></div>
+  <div class="dlg-foot">
+    <button type="button" class="btn" id="b-save">应用到所选</button>
+    <button type="button" class="btn ghost" data-close>取消</button>
+  </div>
+</dialog>
+{% endblock %}
+
+{% block script %}
+<script>
+const PROFILES = {{ profiles_map|tojson }};
+
+function $(id) { return document.getElementById(id); }
+
+function showMsg(id, ok, text) {
+  const box = $(id);
+  if (!box) return;
+  const d = document.createElement('div');
+  d.className = 'msg ' + (ok ? 'ok' : 'err');
+  // 服务端消息一律按纯文本插入（全站约定：不拼 innerHTML）
+  d.textContent = text;
+  box.replaceChildren(d);
+}
+
+function openDlg(d) {
+  if (typeof d.showModal === 'function') d.showModal();
+  else d.setAttribute('open', '');   // 老浏览器降级：直接显示
+}
+function closeDlg(d) {
+  if (typeof d.close === 'function') d.close();
+  else d.removeAttribute('open');
+}
+document.querySelectorAll('dialog').forEach(function(d) {
+  // 点遮罩关闭；点内容不关闭
+  d.addEventListener('click', function(e) { if (e.target === d) closeDlg(d); });
+});
+document.querySelectorAll('[data-close]').forEach(function(b) {
+  b.addEventListener('click', function() { closeDlg(b.closest('dialog')); });
+});
+
+// ---------- 单个档案 ----------
+function fillProfile(key, did, name, opts) {
+  const p = PROFILES[key] || {};
+  const blank = !!(opts && opts.blank);
+  $('f-did').value = did || '';
+  $('f-key').value = key || '';
+  // 改标识等于新建一条档案、旧档案还留着，容易把离线计数拆成两份
+  $('f-key').readOnly = !!key;
+  // 为未关联设备建档案时，标识由服务端按显示名生成并直接建立关联，手填没有意义
+  const newFromDevice = !!(did && !key);
+  $('key-block').style.display = newFromDevice ? 'none' : '';
+  $('key-hint').textContent = key ? '标识不可改：改名会新建档案，旧档案仍然存在。' : '';
+  $('f-display').value = p.display_name || name || '';
+  const fGroup = $('f-group');   // 有云端房间时不渲染，分组只读
+  if (fGroup) fGroup.value = p.group || '';
+  $('f-threshold').value = (p.offline_threshold === null || p.offline_threshold === undefined)
+    ? '' : p.offline_threshold;
+  $('f-raw').value = p.raw_name || name || '';
+  $('f-ignored').checked = !!p.ignored;
+  $('f-muted').checked = !!p.muted;
+  $('f-mute').value = '';
+  $('f-mute-hint').textContent = p.muted_until
+    ? '当前临时静音至 ' + String(p.muted_until).replace('T', ' ').slice(0, 16) : '';
+  $('btn-new').style.display = did ? '' : 'none';
+  $('btn-save').style.display = (did && !key && !blank) ? 'none' : '';
+  $('btn-del').style.display = key ? '' : 'none';
+  $('dlg-title').textContent = key ? '编辑设备档案' : (did ? '为设备新建档案' : '新建设备档案');
+  $('form-msg').replaceChildren();
+  openDlg($('dlg-profile'));
+  if (!key && !did) $('f-display').focus();
+}
+
+document.querySelectorAll('.btn-config').forEach(function(b) {
+  b.addEventListener('click', function() {
+    fillProfile(b.dataset.key, b.dataset.did, b.dataset.name);
+  });
+});
+document.querySelectorAll('.btn-edit').forEach(function(b) {
+  b.addEventListener('click', function() { fillProfile(b.dataset.key, '', '', null); });
+});
+const newBtn = $('new-profile');
+if (newBtn) newBtn.addEventListener('click', function() { fillProfile('', '', '', { blank: true }); });
+
+$('profile-form').addEventListener('submit', function(e) { e.preventDefault(); });
+
+function saveProfile() {
+  const f = new FormData($('profile-form'));
+  if (!String(f.get('key') || '').trim()) {
+    const display = String(f.get('display_name') || '').trim();
+    if (!display) { showMsg('form-msg', false, '请填写显示名称或档案标识'); return; }
+    f.set('key', display);   // 服务端会做规范化
+  }
+  post('/api/profile/save', f, function(j) {
+    if (!j.ok) { showMsg('form-msg', false, j.message || '保存失败'); return; }
+    closeDlg($('dlg-profile'));
+    sessionStorage.setItem('mn-flash', j.message || '档案已保存');
+    location.reload();
+  });
+}
+function newProfile() {
+  const f = new FormData($('profile-form'));
+  post('/api/profile/new', f, function(j) {
+    if (!j.ok) { showMsg('form-msg', false, j.message || '新建失败'); return; }
+    closeDlg($('dlg-profile'));
+    sessionStorage.setItem('mn-flash', j.message || '已新建档案并关联');
+    location.reload();
+  });
+}
+function deleteProfile() {
+  const key = $('f-key').value;
+  if (!key) return;
+  if (!confirm('删除档案「' + key + '」？相关设备会回到「待关联」，配置将失效。')) return;
+  post('/api/profile/delete', form({ key: key }), function(j) {
+    if (!j.ok) { showMsg('form-msg', false, j.message || '删除失败'); return; }
+    closeDlg($('dlg-profile'));
+    sessionStorage.setItem('mn-flash', '档案已删除');
+    location.reload();
+  });
+}
+$('btn-save').addEventListener('click', saveProfile);
+$('btn-new').addEventListener('click', newProfile);
+$('btn-del').addEventListener('click', deleteProfile);
+
+// ---------- 批量配置 ----------
+const boxes = Array.from(document.querySelectorAll('.row-sel'));
+const batchBtn = $('batch-btn');
+const selCount = $('sel-count');
+const selAll = $('sel-all');
+let batchKeys = [];
+
+function selectedKeys() {
+  const out = [];
+  boxes.forEach(function(b) {
+    if (b.checked && out.indexOf(b.value) < 0) out.push(b.value);
+  });
+  return out;
+}
+function refreshSelection() {
+  const keys = selectedKeys();
+  const picked = boxes.filter(function(b) { return b.checked; }).length;
+  if (selCount) {
+    selCount.textContent = keys.length
+      ? '已选 ' + picked + ' 台 / ' + keys.length + ' 个档案' : '未选择';
+  }
+  if (batchBtn) batchBtn.disabled = keys.length === 0;
+  if (selAll) {
+    selAll.checked = boxes.length > 0 && picked === boxes.length;
+    selAll.indeterminate = picked > 0 && picked < boxes.length;
+  }
+}
+boxes.forEach(function(b) { b.addEventListener('change', refreshSelection); });
+if (selAll) {
+  selAll.addEventListener('change', function() {
+    boxes.forEach(function(b) { b.checked = selAll.checked; });
+    refreshSelection();
+  });
+}
+
+function syncBatchInputs() {
+  const g = $('b-group');
+  if (g) g.disabled = $('b-group-clear').checked;
+  $('b-threshold').disabled = $('b-threshold-clear').checked;
+}
+['b-group-clear', 'b-threshold-clear'].forEach(function(id) {
+  const el = $(id);
+  if (el) el.addEventListener('change', syncBatchInputs);
+});
+
+function openBatch() {
+  batchKeys = selectedKeys();
+  if (!batchKeys.length) return;
+  const picked = boxes.filter(function(b) { return b.checked; }).length;
+  $('batch-count').textContent = picked + ' 台设备（' + batchKeys.length + ' 个档案）';
+  const g = $('b-group');
+  if (g) { g.value = ''; $('b-group-clear').checked = false; }
+  $('b-threshold').value = ''; $('b-threshold-clear').checked = false;
+  $('b-ignored').value = 'keep';
+  $('b-muted').value = 'keep';
+  $('b-mute').value = '';
+  $('batch-msg').replaceChildren();
+  syncBatchInputs();
+  openDlg($('dlg-batch'));
+}
+if (batchBtn) batchBtn.addEventListener('click', openBatch);
+
+$('b-save').addEventListener('click', function() {
+  // 忽略会让设备从检测里消失（计数与"已通知"标记仍保留），这是唯一不可见的破坏性操作
+  if ($('b-ignored').value === 'on'
+      && !confirm('忽略后这些设备不再参与检测，确定继续？')) return;
+  const d = new FormData();
+  batchKeys.forEach(function(k) { d.append('key', k); });
+  const groupEl = $('b-group');
+  if (groupEl) {
+    const group = groupEl.value.trim();
+    if (group) d.append('group', group);
+    if ($('b-group-clear').checked) d.append('group_clear', 'on');
+  }
+  const threshold = $('b-threshold').value.trim();
+  if (threshold) d.append('offline_threshold', threshold);
+  if ($('b-threshold-clear').checked) d.append('threshold_clear', 'on');
+  d.append('ignored', $('b-ignored').value);
+  d.append('muted', $('b-muted').value);
+  d.append('mute_minutes', $('b-mute').value);
+
+  const btn = $('b-save');
+  btn.disabled = true;
+  btn.dataset.busyText = btn.textContent;
+  btn.textContent = '应用中…';
+  post('/api/profile/batch', d, function(j) {
+    btn.disabled = false;
+    btn.textContent = btn.dataset.busyText;
+    if (!j.ok) { showMsg('batch-msg', false, j.message || '批量配置失败'); return; }
+    closeDlg($('dlg-batch'));
+    sessionStorage.setItem('mn-flash', j.message || '批量配置已应用');
+    location.reload();
+  });
+});
+
+// ---------- 一键关联 ----------
+const autoLink = $('auto-link');
+if (autoLink) {
+  autoLink.addEventListener('click', function() {
+    const btn = this;
+    btn.dataset.busyText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '关联中…';
+    post('/api/profile/auto-link', new FormData(), function(j) {
+      btn.disabled = false;
+      btn.textContent = btn.dataset.busyText;
+      showMsg('link-msg', !!j.ok, j.message || (j.ok ? '完成' : '操作失败'));
+      if (j.ok && j.linked) {
+        sessionStorage.setItem('mn-flash', j.message || '已关联');
+        setTimeout(function() { location.reload(); }, 900);
+      }
+    });
+  });
+}
+
+// 跨刷新的一次性提示
+(function() {
+  const text = sessionStorage.getItem('mn-flash');
+  if (!text) return;
+  sessionStorage.removeItem('mn-flash');
+  showMsg('flash', true, text);
+})();
+</script>
+{% endblock %}

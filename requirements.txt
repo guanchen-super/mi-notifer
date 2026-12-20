@@ -1,0 +1,11 @@
+APScheduler==3.11.0
+PyYAML==6.0.2
+# 三个无上界的依赖都补了主版本上界：Flask 4 / requests 3 属破坏性升级，
+# 容器重建时会直接装到不兼容版本，然后表现为启动即报错。
+requests>=2.32.0,<3
+Flask>=3.0.0,<4
+Werkzeug>=3.0.0,<4
+# 已验证 v5.0.0：接口签名与设备列表 isOnline / get_split_device / get_third_device 字段均可用。
+# 上界锁到 5.1：扫码登录走的是库的私有方法 _get_qr_login_data / _complete_qr_login，
+# 小版本一改签名就会崩，升级前必须回归一遍扫码流程。
+mijiaAPI>=5.0.0,<5.1

@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}事件历史 · mi-notifier{% endblock %}
+{% block content %}
+<h1>事件历史</h1>
+
+<div class="card">
+  <form method="get" class="filters">
+    <div>
+      <label>类型</label>
+      <select name="kind">
+        <option value="">全部类型</option>
+        {% for k in kinds %}
+        <option value="{{ k.kind }}" {{ 'selected' if kind == k.kind }}>{{ event_label(k.kind) }}（{{ k.c }}）</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label>关键字</label>
+      <input name="q" value="{{ keyword }}" placeholder="标题或内容包含…">
+    </div>
+    <div>
+      <label>时间范围</label>
+      <select name="days">
+        {% for d, label in [(1, '最近 24 小时'), (7, '最近 7 天'), (30, '最近 30 天'), (90, '最近 90 天')] %}
+        <option value="{{ d }}" {{ 'selected' if days == d }}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div><button type="submit" class="btn">筛选</button></div>
+    <div><a class="linkbtn" href="{{ url_for('history') }}">重置</a></div>
+  </form>
+</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <h2 style="margin:0">该区间在线率</h2>
+    <span class="muted">共 {{ total }} 条事件</span>
+  </div>
+  {% if spark.ok %}
+  <svg class="spark" viewBox="0 0 100 30" preserveAspectRatio="none"
+       role="img" aria-label="在线率趋势">
+    <polygon points="{{ spark.area }}" fill="rgba(51,112,255,.12)"/>
+    <polyline points="{{ spark.points }}" fill="none" stroke="var(--brand)"
+              stroke-width="1.5" vector-effect="non-scaling-stroke"
+              stroke-linejoin="round"/>
+  </svg>
+  <div class="row" style="justify-content:space-between;margin-top:8px">
+    <span class="muted">当前 {{ '%.0f'|format(spark.last * 100) }}%</span>
+    <span class="muted">
+      最低 {{ '%.0f'|format(spark.actual_min * 100) }}%　
+      最高 {{ '%.0f'|format(spark.actual_max * 100) }}%　
+      共 {{ trend_points }} 个采样点
+    </span>
+  </div>
+  {% else %}
+  <div class="muted" style="margin-top:12px">该区间内检测记录不足两个点，画不出趋势。</div>
+  {% endif %}
+</div>
+
+<div class="card">
+  {% if rows %}
+  <table>
+    <tr><th style="width:150px">时间</th><th style="width:90px">类型</th>
+        <th style="width:220px">标题</th><th>内容</th><th style="width:80px">送达</th></tr>
+    {% for e in rows %}
+    <tr>
+      <td>{{ e.ts.replace('T', ' ')[:19] }}</td>
+      <td>{{ event_label(e.kind) }}</td>
+      <td>{{ e.title }}</td>
+      <td style="word-break:break-word">{{ e.message }}</td>
+      <td>
+        {% if e.notified %}<span class="tag t-online">已送达</span>
+        {% else %}<span class="tag t-unknown">未送达</span>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+
+  {% if pages > 1 %}
+  <div class="pager">
+    {% if page > 1 %}
+    <a class="btn sm ghost"
+       href="{{ url_for('history', kind=kind, q=keyword, days=days, page=page-1) }}">上一页</a>
+    {% else %}<span class="muted">上一页</span>{% endif %}
+    <span class="muted">第 {{ page }} / {{ pages }} 页</span>
+    {% if page < pages %}
+    <a class="btn sm ghost"
+       href="{{ url_for('history', kind=kind, q=keyword, days=days, page=page+1) }}">下一页</a>
+    {% else %}<span class="muted">下一页</span>{% endif %}
+  </div>
+  {% endif %}
+
+  {% else %}
+  <div class="muted">
+    该条件下没有事件。推送失败的事件会保留为「未送达」，下一轮检测前会自动补发；
+    连续补发失败说明 Bark 配置或网络有问题，可到「通知设置」用测试推送排查。
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
