@@ -1,8 +1,8 @@
 #!/bin/sh
-# 共享 CI 流程：ci 与 release 两个 workflow 都调用本脚本，改逻辑只改这一处。
+# 共享发布流程：tag 与 release 两个 workflow 都调用本脚本，改逻辑只改这一处。
 #
-#   sh dist/ci-pipeline.sh test      普通提交：静态检查 + 回归测试
-#   sh dist/ci-pipeline.sh release   release 分支提交：上面全部 + 构建并推送镜像
+#   sh dist/ci-pipeline.sh test      仅静态检查 + 回归测试（不构建镜像）
+#   sh dist/ci-pipeline.sh release   release 分支提交或 v* 标签：上面全部 + 构建并推送镜像
 #
 # 检出代码由调用方 workflow 完成（用 Gitea 内网地址克隆，避免 github 下载超时）。
 # 本脚本在仓库根目录运行。
@@ -44,8 +44,8 @@ fi
 
 # 镜像仓库与登录用户名写死在这里，避免 secret 配错 owner 导致
 # "denied: not_found: owner not found"；换地址只改这两行。
-IMAGE_REPO="ghcr.io/guanchensuper/mi-notifier"
-REGISTRY_USER="guanchensuper"
+IMAGE_REPO="ghcr.io/guanchen-super/mi-notifier"
+REGISTRY_USER="guanchen-super"
 REGISTRY="${IMAGE_REPO%%/*}"
 
 echo "=== 登录 $REGISTRY ==="

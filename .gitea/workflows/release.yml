@@ -1,7 +1,7 @@
 name: release
 
 # 仅在 release 分支有提交时触发：静态检查 + 回归测试通过后，构建并推送镜像。
-# 与 ci.yml 共用 dist/ci-pipeline.sh，改流程只需改那一个脚本，不用改两处。
+# 与 tag.yml 共用 dist/ci-pipeline.sh，改流程只需改那一个脚本，不用改两处。
 #
 # 镜像任务需要 runner 能访问 Docker（挂载 /var/run/docker.sock），
 # 并配置 secret REGISTRY_TOKEN（GitHub PAT，需 write:packages 权限）。
