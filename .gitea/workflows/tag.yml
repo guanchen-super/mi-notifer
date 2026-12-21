@@ -1,18 +1,18 @@
-name: ci
+name: tag
 
-# 普通提交 / PR 走这里：只跑静态检查 + 回归测试，不构建镜像。
-# 打 v* 标签走 release.yml。两个 workflow 共用 dist/ci-pipeline.sh，
-# 改流程只需改那一个脚本，不用改两处。
+# 仅在推送 v* 标签时触发：静态检查 + 回归测试通过后，构建并推送镜像。
+# 与 release.yml 共用 dist/ci-pipeline.sh，改流程只需改那一个脚本，不用改两处。
+#
+# 镜像任务需要 runner 能访问 Docker（挂载 /var/run/docker.sock），
+# 并配置 secret REGISTRY_TOKEN（GitHub PAT，需 write:packages 权限）。
 
 on:
   push:
-    # 排除标签：标签交给 release.yml；只跑分支提交
-    branches: ["**"]
-  pull_request:
-  workflow_dispatch:
+    tags:
+      - "v*"
 
 jobs:
-  test:
+  release:
     runs-on: ubuntu-latest
     steps:
       # 不使用 actions/checkout：runner 会从 github.com 下载该 action，NAS 网络不稳定时会超时。
@@ -27,5 +27,8 @@ jobs:
           set -eu
           git clone "http://x-access-token:${GITHUB_TOKEN}@gitea:3000/${GITHUB_REPOSITORY}.git" .
           git checkout "$GITHUB_SHA"
-      - name: 检查与测试
-        run: sh dist/ci-pipeline.sh test
+      - name: 检查、测试并推送镜像
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: sh dist/ci-pipeline.sh release
