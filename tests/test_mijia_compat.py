@@ -48,3 +48,77 @@ def test_qr_start_rejects_non_dict():
 
     with pytest.raises(RuntimeError, match="格式异常"):
         mijia_compat.qr_start(_Bad())
+
+
+class _FakeConsumableApi:
+    """底层请求返回两个状态分组：第一组 1 项未知，第二组 2 项充足。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def get_homes_list(self):
+        return [{"id": "100", "name": "家"}]
+
+    def get_consumable_items(self):
+        # 库的公开方法只返回第一组，用来对照"漏项"的旧行为
+        return [{"did": "d1", "name": "空调", "details": {"description": "健康滤网"},
+                 "state": 2, "value": "状态未知"}]
+
+    def _get_home_owner(self, home_id):
+        return 42
+
+    def _request(self, uri, data):
+        self.calls.append((uri, data))
+        return {"items": [
+            {"state": 2, "count": 1, "consumes_data": [{
+                "did": "d1", "name": "空调",
+                "details": {"description": "健康滤网", "state": 2, "value": "状态未知"},
+                "is_online": False,
+            }]},
+            {"state": 1, "count": 2, "consumes_data": [
+                {"did": "d2", "name": "门窗传感器",
+                 "details": [{"description": "电池", "state": 1, "value": "100",
+                              "type_name": "battery"},
+                             {"description": "备用电池", "state": 1, "value": "90",
+                              "type_name": "battery"}]},
+                {"did": "d3", "name": "空气净化器",
+                 "details": [{"description": "滤芯", "state": 1, "value": "21",
+                              "left_time": "744"}]},
+            ]},
+        ]}
+
+
+def test_list_consumables_reads_all_state_groups():
+    api = _FakeConsumableApi()
+    items = mijia_compat.list_consumables(api)
+
+    assert len(items) == 3, "应跨所有状态分组拉取，而不是只取第一组"
+    assert {i["did"] for i in items} == {"d1", "d2", "d3"}
+    assert all(i["home_id"] == "100" for i in items)
+    # 请求参数沿用库的约定：home_id / owner_id / filter_ignore
+    uri, data = api.calls[0]
+    assert uri == "/v2/home/standard_consumable_items"
+    assert data == {"home_id": 100, "owner_id": 42, "filter_ignore": True}
+
+
+def test_list_consumables_folds_single_detail():
+    api = _FakeConsumableApi()
+    items = {i["did"]: i for i in mijia_compat.list_consumables(api)}
+    assert isinstance(items["d1"]["details"], dict), "单耗材的 details 应折成 dict"
+    assert isinstance(items["d2"]["details"], list), "多耗材的 details 保持 list"
+
+
+def test_list_consumables_falls_back_without_private_methods():
+    class _PublicOnly:
+        def get_consumable_items(self):
+            return [{"did": "only"}]
+
+    assert mijia_compat.list_consumables(_PublicOnly()) == [{"did": "only"}]
+
+
+def test_list_consumables_skips_bad_home():
+    class _OneBad(_FakeConsumableApi):
+        def _get_home_owner(self, home_id):
+            raise RuntimeError("token 失效")
+
+    assert mijia_compat.list_consumables(_OneBad()) == []

@@ -6,7 +6,13 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+log = logging.getLogger(__name__)
+
+# 耗材接口路径：库的 get_consumable_items() 只取第一个状态分组，要走底层请求补全
+_CONSUMABLE_URI = "/v2/home/standard_consumable_items"
 
 # 版本不匹配时的统一提示：requirements.txt 里锁的是 5.0.x
 _VERSION_HINT = (
@@ -64,7 +70,61 @@ def list_shared_devices(api: Any) -> list:
 
 
 def list_consumables(api: Any) -> list:
-    return list(api.get_consumable_items() or [])
+    """拉取全部耗材/电池项，跨所有家庭、所有状态分组。
+
+    库的 ``get_consumable_items()`` 内部只取 ``ret["items"][0]["consumes_data"]``，
+    即第一个状态分组。米家把结果按状态分成多组（未知/充足/不足/耗尽），
+    "耗材未知"排在第一组时，后面整组充足的电池和滤芯就被丢掉了——表现就是
+    米家 App 有二十项、本服务只剩两项。这里走底层请求遍历所有分组补全。
+
+    底层私有方法缺失时退回库的公开方法，避免升级 mijiaAPI 后彻底不可用。
+    """
+    request = getattr(api, "_request", None)
+    owner = getattr(api, "_get_home_owner", None)
+    if not (callable(request) and callable(owner)):
+        log.warning("mijiaAPI 缺少底层请求能力，耗材可能不完整（只取第一组）")
+        return list(api.get_consumable_items() or [])
+
+    out: list[dict] = []
+    for home in api.get_homes_list() or []:
+        if not isinstance(home, dict):
+            continue
+        home_id = str(home.get("id") or "")
+        if not home_id:
+            continue
+        try:
+            owner_id = owner(home_id)
+            ret = request(_CONSUMABLE_URI, {
+                "home_id": int(home_id),
+                "owner_id": owner_id,
+                "filter_ignore": True,
+            })
+        except Exception as exc:
+            # 单个家庭失败不影响其它家庭，也能返回部分结果
+            log.warning("拉取家庭 %s 的耗材失败：%s", home_id, exc)
+            continue
+        if not isinstance(ret, dict):
+            continue
+        groups = ret.get("items")
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            consumes = group.get("consumes_data")
+            if not isinstance(consumes, list):
+                continue
+            for raw in consumes:
+                if not isinstance(raw, dict):
+                    continue
+                item = dict(raw)
+                # 与库行为一致：单耗材时把 list 折成 dict，简化调用方解析
+                details = item.get("details")
+                if isinstance(details, list) and len(details) == 1:
+                    item["details"] = details[0]
+                item["home_id"] = home_id
+                out.append(item)
+    return out
 
 
 def room_map(api: Any) -> dict[str, str]:
