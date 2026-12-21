@@ -1,0 +1,33 @@
+name: release
+
+# 只在打 v* 标签时触发：静态检查 + 回归测试通过后，构建并推送镜像。
+# 与 ci.yml 共用 dist/ci-pipeline.sh，改流程只需改那一个脚本，不用改两处。
+#
+# 镜像任务需要 runner 能访问 Docker（挂载 /var/run/docker.sock），
+# 并配置 secret REGISTRY_TOKEN（GitHub PAT，需 write:packages 权限）。
+# 镜像地址在 dist/ci-pipeline.sh 里，换地址只改那一行。
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -eu
+          git clone "http://x-access-token:${GITHUB_TOKEN}@gitea:3000/${GITHUB_REPOSITORY}.git" .
+          git checkout "$GITHUB_SHA"
+      - name: 检查、测试并推送镜像
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: sh dist/ci-pipeline.sh release
