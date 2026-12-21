@@ -37,8 +37,8 @@ Web 后台提供：设备配置（忽略/别名/阈值/静音，分组取自云�
 **A. 用预构建镜像（推荐）**
 
 ```bash
-# 把 docker-compose.yml 里的 image 改成发布地址，例如：
-#   image: ghcr.io/<owner>/mi-notifier:latest
+# 把 docker-compose.yml 里的 image 改成发布地址：
+#   image: ghcr.io/guanchen-super/mi-notifier:latest
 docker compose up -d
 ```
 
@@ -49,8 +49,8 @@ docker build -t mi-notifier:latest .
 docker compose up -d
 ```
 
-自己发布镜像：`IMAGE_REPO=ghcr.io/<owner>/mi-notifier TAG=v1.0.0 sh dist/publish-image.sh`。
-打 `v*` tag 时 `.gitea/workflows/ci.yml` 会先跑测试，通过后再构建并推送镜像（需配置 3 个 secrets，见该文件头注释）。
+自己发布镜像：`IMAGE_REPO=ghcr.io/guanchen-super/mi-notifier TAG=v1.0.0 sh dist/publish-image.sh`。
+打 `v*` tag 时 `.gitea/workflows/release.yml` 会先跑测试，通过后再构建并推送镜像（只需配置 secret `REGISTRY_TOKEN`：GitHub PAT，需 `write:packages` 权限）。普通分支提交走 `ci.yml`，两者共用 `dist/ci-pipeline.sh`，改流程只改这一处。
 
 遇到问题先跑 `python -m src.main --doctor`，或看 [docs/faq.md](docs/faq.md)。
 
@@ -329,7 +329,7 @@ ruff check src          # 静态检查（语法 / 未定义名 / 未使用导入
 `tests/test_new_features.py`（网关抑制口径、HA 档案折叠、时间基准、档案清零、节流、
 `/healthz`、临时静音、最后在线时间、离线汇总）。
 
-CI 见 `.gitea/workflows/ci.yml`：Python 3.12 上跑 `ruff check src` 与 `python -m pytest -q`。工作流需要 Gitea 启用 Actions 并注册 runner，否则只会停在排队状态，不影响服务运行。
+CI 见 `.gitea/workflows/`：分支提交走 `ci.yml`，打 `v*` 标签走 `release.yml`，两者共用 `dist/ci-pipeline.sh`（Python 3 上跑 `ruff check src` 与 `python3 -m pytest -q`，标签额外构建并推送镜像）。工作流需要 Gitea 启用 Actions 并注册 runner，否则只会停在排队状态，不影响服务运行。
 
 ## 扩展其它推送渠道
 
