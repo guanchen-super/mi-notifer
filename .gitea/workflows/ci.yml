@@ -1,0 +1,92 @@
+name: ci
+
+# 一条流水线做两件事：
+#   1. 每次 push / PR：静态检查 + 回归测试；
+#   2. 打 v* 标签时：测试通过后再构建并推送镜像。
+#
+# 镜像任务需要 runner 能访问 Docker（挂载 /var/run/docker.sock），
+# 并配置 secrets：IMAGE_REPO（完整仓库地址）、REGISTRY_USER、REGISTRY_TOKEN。
+# 没有配置时会明确失败并给出提示，而不是静默跳过。
+# 如果 runner 无法构建镜像，可在 NAS 上手动执行 dist/publish-image.sh。
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # 不使用 actions/checkout：runner 会从 github.com 下载该 action，NAS 网络不稳定时会超时。
+      # 直接用 Gitea 内部地址克隆，job 容器与 Gitea 同在 gitea_default 网络。
+      - name: 检出代码
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -eu
+          git clone "http://x-access-token:${GITHUB_TOKEN}@gitea:3000/${GITHUB_REPOSITORY}.git" .
+          git checkout "$GITHUB_SHA"
+      # 不再使用 setup-python：它会从 github.com 下载 Python 包，NAS 网络不稳定时会超时。
+      # 直接使用 runner 镜像自带的 python3。
+      - name: 检查 Python
+        run: python3 --version
+      - name: 安装依赖
+        env:
+          PIP_BREAK_SYSTEM_PACKAGES: "1"
+        run: |
+          python3 -m pip install --no-cache-dir -r requirements.txt pytest ruff
+      - name: 静态检查
+        run: ruff check src
+      - name: 回归测试
+        run: python3 -m pytest -q
+
+  image:
+    needs: test
+    # 普通提交只跑测试；只有 v1.2.3 这类标签才打包镜像
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -eu
+          git clone "http://x-access-token:${GITHUB_TOKEN}@gitea:3000/${GITHUB_REPOSITORY}.git" .
+          git checkout "$GITHUB_SHA"
+
+      - name: 检查 registry 配置
+        env:
+          IMAGE_REPO: ${{ secrets.IMAGE_REPO }}
+        run: |
+          if [ -z "$IMAGE_REPO" ]; then
+            echo "缺少 secrets.IMAGE_REPO（以及 REGISTRY_USER / REGISTRY_TOKEN）" >&2
+            echo "到仓库 Settings → Actions → Secrets 配置后重新打标签" >&2
+            exit 1
+          fi
+
+      - name: 登录 registry
+        env:
+          IMAGE_REPO: ${{ secrets.IMAGE_REPO }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -eu
+          REGISTRY="${IMAGE_REPO%%/*}"
+          echo "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
+
+      - name: 构建并推送
+        env:
+          IMAGE_REPO: ${{ secrets.IMAGE_REPO }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          docker build -t "$IMAGE_REPO:$TAG" -t "$IMAGE_REPO:latest" .
+          docker push "$IMAGE_REPO:$TAG"
+          docker push "$IMAGE_REPO:latest"
