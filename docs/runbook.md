@@ -15,26 +15,37 @@ docker compose logs -f --tail 100 mi-notifier        # 最近日志
 
 ## 2. 备份与恢复
 
+数据全在挂载卷（默认 `./data`），配置在 `./config` 与 `./.env`。
+
 ```bash
-sh dist/backup-on-nas.sh              # 备份一次：DB 快照 + 米家 token + .env + config.yaml
-sh dist/backup-on-nas.sh list         # 看现有备份
-sh dist/backup-on-nas.sh restore <stamp>   # 恢复（会停容器，需输入 yes）
+# 冷备：停容器整目录打包
+docker compose stop mi-notifier
+tar czf mi-notifier-$(date +%Y%m%d).tar.gz data config .env
+docker compose start mi-notifier
+
+# 热备：不停容器，用 SQLite backup API 生成一致性快照
+docker compose exec mi-notifier python -c "
+import sqlite3
+src = sqlite3.connect('/data/mi-notifier.db')
+dst = sqlite3.connect('/data/backups/snapshot.db')
+with dst: src.backup(dst)
+src.close(); dst.close()
+"
 ```
 
-- 备份用 SQLite 的 `backup` API 生成一致性快照，并跑 `PRAGMA integrity_check`；坏快照会直接失败。
-- 默认保留最近 7 份，`BACKUP_KEEP=14 sh dist/backup-on-nas.sh` 可改。
-- 文件在数据卷的 `backups/` 下，**和数据在同一块盘**：只防误删和库损坏。
-  请再用 Hybrid Backup Sync 把 `backups/` 同步到另一块盘或异地。
-- 恢复会覆盖 DB、`auth/mijia.json`、`.env`、`config/config.yaml`，并清理 `-wal/-shm`。先停掉正在进行的扫码。
+- 热备后建议跑一次 `PRAGMA integrity_check` 确认快照可用；坏快照不如没有。
+- **备份和数据在同一块盘**：只防误删和库损坏，请再同步到另一块盘或异地。
+- 恢复时先停容器，覆盖 `data/`（DB、`auth/mijia.json`、报告）、`config/config.yaml`、`.env`，
+  并清理 DB 旁的 `-wal/-shm` 文件。先停掉正在进行的扫码。
 
 **演练**：每月拿一份旧备份恢复到一个临时目录，确认能打开（`sqlite3 xxx.db "pragma integrity_check"`）。
 
 ## 3. 修改配置（config.yaml）
 
-配置文件在宿主机 `/share/Container/mi-notifier/config/config.yaml`，整个 `config/` 目录挂进容器：
+配置文件在宿主机 `./config/config.yaml`，整个 `config/` 目录挂进容器：
 
 ```bash
-vi /share/Container/mi-notifier/config/config.yaml
+vi ./config/config.yaml
 docker compose restart mi-notifier      # 进程启动时才读配置，restart 即可
 ```
 
@@ -131,7 +142,7 @@ docker inspect -f '{{.State.Health.Status}}' mi-notifier
 `requirements.txt` 锁 `<5.1`，扫码登录依赖库的私有方法。
 
 1. 改 `requirements.txt` 的版本上界；
-2. `python -m pytest tests/test_mijia_compat.py -q` —— 私有方法改名会在这里直接失败；
+2. 确认 mijiaAPI 的私有方法签名未变（`_get_qr_login_data` / `_complete_qr_login`）——改了会在扫码时抛 `AttributeError`；
 3. 重建镜像后，用「扫码登录」页**真扫一次**（扫码流程自动化测不了）；
 4. 不行就回滚镜像，别在生产上边试边改。
 
@@ -153,11 +164,10 @@ docker compose up -d
 | 检测周期改了没变 | 同时填了 cron 和 interval，cron 被忽略；或没重启 | 概览页「检测周期」卡片确认实际生效值 |
 | 页面打不开 | 容器没起来 / 端口映射不同 | `docker ps`；看日志里的"已回退到" |
 | 页面能开但数据不更新 | 调度器卡死 / token 过期 | `/healthz` + 事件历史里的 `provider_error` |
-| CI 一直排队 | Gitea 未启用 Actions 或没有 runner | 配 runner，或忽略（不影响运行） |
 
 ## 10. 已知限制
 
 - `home_assistant` 数据源与 HA 通知通道**没有在真实 HA 上验证过**（按官方 REST 文档实现）；
   切过去之前先用「数据源 → 测试连接」确认。
 - 米家云走社区库，接口非官方，可能随小米调整而失效；失效时会推 `provider_error`，不会静默。
-- 备份不加密（含 token、Bark key、config.yaml），放在 NAS 上请注意共享权限。
+- 备份不加密（含 token、Bark key、config.yaml），放在共享目录里请注意权限设置。

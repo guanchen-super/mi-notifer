@@ -46,12 +46,14 @@
 ## 数据怎么备份？换机器怎么迁移？
 
 ```bash
-sh dist/backup-on-nas.sh            # DB + token + .env + config.yaml，带完整性校验
-sh dist/backup-on-nas.sh restore <stamp>
+# 冷备：停容器整目录打包
+docker compose stop mi-notifier
+tar czf mi-notifier-$(date +%Y%m%d).tar.gz data config .env
+docker compose start mi-notifier
 ```
 
-备份在同一块盘上，只防误删/库损坏；请再用 Hybrid Backup Sync 之类的工具同步到别处。
-换机器：把数据目录整体拷过去，`docker compose up -d` 即可。
+备份和数据在同一块盘上，只防误删/库损坏；请再同步到别处。
+换机器：把 `data/`、`config/`、`.env` 整体拷过去，`docker compose up -d` 即可。
 
 ## 能不能接 Home Assistant？
 
@@ -59,23 +61,17 @@ sh dist/backup-on-nas.sh restore <stamp>
 但**它们没有在真实 HA 环境实测过**，只按官方 REST 文档实现，字段与行为可能有偏差。
 切换前先用「数据源 → 测试连接」确认；出问题请以米家云为准。
 
-## CI 一直卡在 "Set up job" / 没有可用 runner
+## CI 在做什么？
 
-Gitea Actions 需要一台 runner。卡在 `Set up job` 说明任务容器起不来：
+GitHub Actions 跑两件事：`ruff check src` 静态检查，以及 `docker build` 验证 Dockerfile 可用（不推送镜像）。
+不需要 CI 时，仓库 Settings → Actions 关掉即可，提交不受影响。
 
-- runner 主机拉不到 `docker.gitea.com/runner-images:ubuntu-latest`（国内常见）——先在那台机器上 `docker pull` 一次；
-- runner 是 ARM Mac 而镜像是 amd64，模拟运行极慢，建议换成 Linux x86_64 的 runner；
-- runner 的名字（如 `mac-arm-runner`）和标签（`ubuntu-latest`）是**注册时**指定的，不是仓库里的配置。
-  改名/删除在 Gitea「设置 → Actions → Runner」。
-
-镜像打包任务还需要 runner 能访问 Docker（挂载 `/var/run/docker.sock`）。
-做不到时，在 NAS 上手动构建即可：
+自己发布镜像：
 
 ```bash
-IMAGE_REPO=ghcr.io/<owner>/mi-notifier TAG=v1.0.0 sh dist/publish-image.sh
+docker build -t <registry>/<owner>/mi-notifier:v1.0.0 .
+docker push <registry>/<owner>/mi-notifier:v1.0.0
 ```
-
-不需要 CI 时，仓库 Settings → Actions 关掉即可，提交不受影响。
 
 ## 为什么没有 HTTPS？能放公网吗？
 

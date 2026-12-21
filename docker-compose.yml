@@ -6,23 +6,25 @@ services:
     container_name: mi-notifier
     restart: unless-stopped
     ports:
-      - "18080:80"
+      # 左侧是宿主机端口，按需修改；容器内始终监听 80
+      - "8080:80"
     volumes:
-      - /share/Container/mi-notifier:/data
+      # 数据目录：token、报告、SQLite 历史都在这里，可改到任意持久化路径
+      - ./data:/data
       # 配置目录：直接编辑宿主机上的 config/config.yaml，改完执行
       #   docker compose restart mi-notifier
       # 生效（进程启动时才读配置；改的是 .env 则要 up -d 重建容器）。
       # 宿主机上没有 config.yaml 时，容器启动会从镜像内置默认配置复制一份过去，
       # 不会再出现"挂载点被建成目录导致启动失败"。
-      - /share/Container/mi-notifier/config:/app/config
+      - ./config:/app/config
     env_file:
-      - /share/Container/mi-notifier/.env
+      - ./.env
     environment:
       TZ: "Asia/Shanghai"
-      # 容器内监听 80；宿主机访问端口见上面 ports 的左侧（当前 8080）
+      # 容器内监听 80；宿主机访问端口见上面 ports 的左侧
       WEB_PORT: "80"
     # 容器以 UID 1000 运行，默认不能绑定 80 这类 <1024 端口。
     # 这个 sysctl 只作用于本容器的网络命名空间，把非特权端口下限降到 0。
-    # 需要内核 >= 5.7（QTS 5.x 的 TS-464C 满足）。
+    # 需要内核 >= 5.7；内核较老时把 ports 改成 "8080:8080" 并设 WEB_PORT=8080。
     sysctls:
       net.ipv4.ip_unprivileged_port_start: 0

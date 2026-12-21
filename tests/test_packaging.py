@@ -8,7 +8,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def test_compose_mounts_config_directory():
     text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "/share/Container/mi-notifier/config:/app/config" in text
+    # 开源版用相对路径 ./config，NAS 版用 /share/Container/mi-notifier/config；
+    # 两者都是挂整个目录，只要求目标端是 /app/config 即可
+    assert any(f"{src}:/app/config" in text for src in ("./config", "/share/Container/mi-notifier/config"))
     # 旧写法：挂单个文件，宿主机缺文件时会被 Docker 建成目录
     assert "config/config.yaml:/app/config/config.yaml" not in text
 

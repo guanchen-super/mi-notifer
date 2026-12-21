@@ -1,21 +1,22 @@
 name: release
 
-# 只在打 v* 标签时触发：静态检查 + 回归测试通过后，构建并推送镜像。
-# 与 ci.yml 共用 dist/ci-pipeline.sh，改流程只需改那一个脚本，不用改两处。
+# 仅在 release 分支有提交时触发：静态检查 + 回归测试通过后，构建并推送镜像。
+# 与 tag.yml 共用 dist/ci-pipeline.sh，改流程只需改那一个脚本，不用改两处。
 #
 # 镜像任务需要 runner 能访问 Docker（挂载 /var/run/docker.sock），
 # 并配置 secret REGISTRY_TOKEN（GitHub PAT，需 write:packages 权限）。
-# 镜像地址在 dist/ci-pipeline.sh 里，换地址只改那一行。
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - release
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      # 不使用 actions/checkout：runner 会从 github.com 下载该 action，NAS 网络不稳定时会超时。
+      # 直接用 Gitea 内部地址克隆，job 容器与 Gitea 同在 gitea_default 网络。
       - name: 检出代码
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
