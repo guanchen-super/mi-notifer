@@ -1,11 +1,97 @@
-__pycache__/
-*.pyc
+# ============================================================
+# mi-notifier 内容管理策略（白名单）
+# ------------------------------------------------------------
+# 适用范围：仅作用于本仓库的 Git 工作区（版本控制），不影响镜像构建上下文；
+#           Docker 构建上下文由 .dockerignore 单独控制。
+# 优先级：Git 自上而下匹配，后面的规则覆盖前面的规则；「!」表示放行。
+#         目录若被忽略，其内部文件无法被放行，故先用 !*/ 放行目录层级，
+#         再逐项放行核心文件；第 5 节的显式忽略可覆盖通用放行，
+#         如需针对个别路径例外，在第 5 节之后追加 ! 规则即可。
+# 注意：已被 Git 跟踪的文件不受 .gitignore 约束，需先执行
+#       git rm --cached <path> 才会从仓库移除并转为被忽略。
+#       全局 excludesfile（core.excludesfile）与 .git/info/exclude
+#       的优先级均低于本文件；本文件对仓库内所有目录生效。
+# ============================================================
+
+# 1) 默认忽略一切，仅放行下列核心内容
+*
+!*/
+
+# 2) 构建 / 运行 / 编译 / 发布
+!Dockerfile
+!docker-compose.yml
+!docker-entrypoint.sh
+!requirements.txt
+!pyproject.toml
+!LICENSE
+!src/
+!src/**
+!dist/ci-pipeline.sh
+!dist/publish-image.sh
+!dist/导入说明.txt
+
+# 3) 工作流
+!.gitea/
+!.gitea/workflows/
+!.gitea/workflows/**
+!.github/
+!.github/workflows/
+!.github/workflows/**
+
+# 4) 配置与版本控制元文件
+!.dockerignore
+!.env.example
+!.gitattributes
+!.gitignore
+!config/
+!config/config.example.yaml
+!data/
+!data/.gitkeep
+
+# 5) 运行维护所需文档与回归测试（CI 依赖 tests/ 执行 pytest）
+!README.md
+!donate.jpg
+!docs/
+!docs/faq.md
+!docs/runbook.md
+!tests/
+!tests/**
+
+# 6) 显式忽略的无关内容（密钥、运行数据、缓存、产物、本地工具）
 .env
+.env.*
+!.env.example
+config/config.yaml
+config/*.yaml
+!config/config.example.yaml
+
 data/*
 !data/.gitkeep
-config/config.yaml
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+
+*.tar
+*.tar.gz
+*.zip
+*.log
+*.tmp
+*.bak
+*.swp
+
+.vscode/
+.idea/
+.codebuddy/
 .codegraph/
 .workbuddy/
-.vscode/
-.pytest_cache/
-*.tar
+.DS_Store
+Thumbs.db
