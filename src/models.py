@@ -118,6 +118,7 @@ class Consumable:
     state: int = 0
     is_battery: bool = False
     online: bool = True
+    room: str = ""
 
     @property
     def depleted(self) -> bool:

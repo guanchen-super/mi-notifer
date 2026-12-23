@@ -7,7 +7,8 @@
   本页保存的设置存在数据库里，<b>优先于 config.yaml</b>，保存后立即生效。
 </div>
 
-<form method="post" id="push-form">
+<form method="post" id="push-form"
+      action="{{ url_for('push_settings', room=room or None) }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 <input type="hidden" name="consumable_rows" id="consumable-rows" value="{{ consumables|length }}">
 
@@ -58,12 +59,21 @@
   <h2>耗材提醒阈值配置</h2>
   <div class="muted" style="margin-bottom:12px;line-height:1.7">
     每项耗材可单独设置开关、阈值（剩余百分比，1~100）与是否加入报告；
-    新增项为默认<b>开启、20%、加入报告</b>。已发现的耗材会自动列出，也可手动添加尚未拉取到的耗材。
+    新增项为默认<b>开启、20%、加入报告</b>。按房间分页展示，已发现的耗材会自动列出，也可手动添加尚未拉取到的耗材。
   </div>
+  {% if room_tabs %}
+  <div class="room-tabs" id="consumable-room-tabs">
+    <a class="room-tab {{ 'active' if not room }}" href="{{ url_for('push_settings') }}">全部<span class="count">{{ consumables_total }}</span></a>
+    {% for r, n in room_tabs %}
+    <a class="room-tab {{ 'active' if room == r }}" href="{{ url_for('push_settings', room=r) }}">{{ r }}<span class="count">{{ n }}</span></a>
+    {% endfor %}
+  </div>
+  {% endif %}
   <div style="overflow-x:auto">
   <table id="consumable-table">
     <thead>
       <tr>
+        <th>房间</th>
         <th>设备</th>
         <th>耗材名称</th>
         <th>设备 DID</th>
@@ -77,14 +87,16 @@
       {% for c in consumables %}
       <tr>
         <td><input type="hidden" name="c_{{ loop.index0 }}_key" value="{{ c.key }}">
-          <input name="c_{{ loop.index0 }}_device" value="{{ c.device }}" placeholder="设备名"></td>
+          <input type="hidden" name="c_{{ loop.index0 }}_room" value="{{ c.room }}">
+          {{ c.room or '-' }}</td>
+        <td><input name="c_{{ loop.index0 }}_device" value="{{ c.device }}" placeholder="设备名"></td>
         <td><input name="c_{{ loop.index0 }}_name" value="{{ c.name }}" placeholder="耗材名"></td>
         <td><input name="c_{{ loop.index0 }}_did" value="{{ c.did }}" placeholder="did"></td>
         <td><input type="checkbox" name="c_{{ loop.index0 }}_enabled" {{ 'checked' if c.enabled }} style="width:auto"></td>
         <td><input type="number" name="c_{{ loop.index0 }}_threshold" min="1" max="100"
                    value="{{ c.threshold }}"></td>
         <td><input type="checkbox" name="c_{{ loop.index0 }}_in_report" {{ 'checked' if c.in_report }} style="width:auto"></td>
-        <td><button type="button" class="linkbtn" onclick="removeRow(this)">删除</button></td>
+        <td><button type="button" class="linkbtn">删除</button></td>
       </tr>
       {% endfor %}
     </tbody>
@@ -118,6 +130,7 @@
 
   const body = document.getElementById('consumable-body');
   const rowsInput = document.getElementById('consumable-rows');
+  const currentRoom = {{ room|tojson }};
   let next = body.querySelectorAll('tr').length;
   function removeRow(btn){
     btn.closest('tr').remove();
@@ -128,13 +141,17 @@
     const tr = document.createElement('tr');
     tr.innerHTML =
       '<td><input type="hidden" name="c_' + i + '_key" value="">' +
-        '<input name="c_' + i + '_device" placeholder="设备名"></td>' +
+        '<input type="hidden" name="c_' + i + '_room" data-room-input>' +
+        '<span data-room-text>-</span></td>' +
+      '<td><input name="c_' + i + '_device" placeholder="设备名"></td>' +
       '<td><input name="c_' + i + '_name" placeholder="耗材名"></td>' +
       '<td><input name="c_' + i + '_did" placeholder="did"></td>' +
       '<td><input type="checkbox" name="c_' + i + '_enabled" checked style="width:auto"></td>' +
       '<td><input type="number" name="c_' + i + '_threshold" min="1" max="100" value="20"></td>' +
       '<td><input type="checkbox" name="c_' + i + '_in_report" checked style="width:auto"></td>' +
       '<td><button type="button" class="linkbtn">删除</button></td>';
+    tr.querySelector('[data-room-input]').value = currentRoom || '';
+    tr.querySelector('[data-room-text]').textContent = currentRoom || '-';
     tr.querySelector('.linkbtn').addEventListener('click', function(){ removeRow(this); });
     body.appendChild(tr);
   });

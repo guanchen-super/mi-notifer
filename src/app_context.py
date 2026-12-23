@@ -316,6 +316,16 @@ class AppContext:
         with self._lock:
             return list(self._consumables_cache), self._consumables_at
 
+    def device_room_map(self) -> dict[str, str]:
+        """从已缓存的设备列表取 did -> 房间映射，供耗材按房间分页（不触发云端请求）。"""
+        with self._lock:
+            devices = list(self._devices_cache)
+        return {
+            d.did: (str(getattr(d, "room", "") or "").strip()
+                    or str((d.raw or {}).get("group") or "").strip())
+            for d in devices
+        }
+
     def run_check(self, notify: bool = True, dry_run: bool = False) -> tuple[CheckResult, list[Event], str]:
         """执行一次检测。
 
