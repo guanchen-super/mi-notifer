@@ -2,7 +2,7 @@ services:
   mi-notifier:
     # 本地构建用 mi-notifier:latest；改用已发布的镜像时替换为：
     #   image: ghcr.io/guanchensuper/mi-notifier:latest
-    image: ghcr.io/guanchensuper/mi-notifier:latest
+    image: ghcr.io/guanchen-super/mi-notifier:latest
     container_name: mi-notifier
     restart: unless-stopped
     ports:
