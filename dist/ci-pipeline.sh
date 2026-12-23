@@ -44,8 +44,8 @@ fi
 
 # 镜像仓库与登录用户名写死在这里，避免 secret 配错 owner 导致
 # "denied: not_found: owner not found"；换地址只改这两行。
-IMAGE_REPO="ghcr.io/guanchensuper/mi-notifier"
-REGISTRY_USER="guanchensuper"
+IMAGE_REPO="ghcr.io/guanchen-super/mi-notifier"
+REGISTRY_USER="guanchen-super"
 REGISTRY="${IMAGE_REPO%%/*}"
 
 echo "=== 登录 $REGISTRY ==="
