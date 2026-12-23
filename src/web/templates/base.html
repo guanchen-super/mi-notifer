@@ -60,6 +60,15 @@
   .filters { display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; }
   .filters label { margin:0 0 4px; }
   .filters input, .filters select { max-width:200px; }
+  /* 按房间分页的页签：动态生成，切换后只展示对应房间的数据 */
+  .room-tabs { display:flex; gap:6px; flex-wrap:wrap; margin:0 0 14px;
+               border-bottom:1px solid var(--line); padding-bottom:10px; }
+  .room-tab { background:#f5f6f8; color:var(--muted); border:1px solid transparent;
+              border-radius:6px; padding:5px 12px; font-size:13px; text-decoration:none; }
+  .room-tab:hover { color:var(--brand); border-color:var(--line); }
+  .room-tab.active { background:#eef3ff; color:var(--brand); border-color:#c9d9ff; font-weight:600; }
+  .room-tab .count { color:var(--muted); font-weight:400; font-size:12px; margin-left:4px; }
+  .room-tab.active .count { color:var(--brand); }
 </style>
 {% block style %}{% endblock %}
 </head>
@@ -131,6 +140,22 @@ function post(url, data, cb) {
     });
 }
 function form(obj){ const d=new FormData(); for(const k in obj) d.append(k,obj[k]); return d; }
+// 房间分页切换时保持滚动位置，避免跳转回页面顶部
+(function(){
+  const KEY='mn-room-scroll';
+  document.addEventListener('click', function(e){
+    const tab=e.target.closest('.room-tab[data-keep-scroll]');
+    if(tab) sessionStorage.setItem(KEY, window.scrollY+'|'+location.pathname);
+  });
+  const raw=sessionStorage.getItem(KEY);
+  if(!raw) return;
+  sessionStorage.removeItem(KEY);
+  const pos=raw.split('|');
+  if(pos[1]!==location.pathname) return;
+  const y=Number(pos[0])||0;
+  window.scrollTo(0,y);
+  requestAnimationFrame(function(){ window.scrollTo(0,y); });
+})();
 </script>
 {% block script %}{% endblock %}
 </body>

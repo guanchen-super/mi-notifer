@@ -135,6 +135,7 @@ class Storage:
                     enabled INTEGER DEFAULT 1,
                     threshold INTEGER DEFAULT 20,
                     in_report INTEGER DEFAULT 1,
+                    room TEXT DEFAULT '',
                     updated_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS push_reports (
@@ -169,6 +170,9 @@ class Storage:
         pcols = {row["name"] for row in conn.execute("PRAGMA table_info(device_profiles)")}
         if "muted_until" not in pcols:
             conn.execute("ALTER TABLE device_profiles ADD COLUMN muted_until TEXT")
+        ccols = {row["name"] for row in conn.execute("PRAGMA table_info(consumable_configs)")}
+        if "room" not in ccols:
+            conn.execute("ALTER TABLE consumable_configs ADD COLUMN room TEXT DEFAULT ''")
 
     # ---------- 设备状态机 ----------
     def get_device_state(self, provider: str, did: str) -> Optional[dict]:
@@ -400,21 +404,23 @@ class Storage:
             return {r["key"]: dict(r) for r in rows}
 
     def save_consumable_config(self, key: str, did: str, device: str, name: str,
-                               enabled: bool, threshold: int, in_report: bool) -> None:
+                               enabled: bool, threshold: int, in_report: bool,
+                               room: str = "") -> None:
         now = datetime.now().isoformat(timespec="seconds")
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO consumable_configs
-                    (key, did, device, name, enabled, threshold, in_report, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (key, did, device, name, enabled, threshold, in_report, room, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET
                     did=excluded.did, device=excluded.device, name=excluded.name,
                     enabled=excluded.enabled, threshold=excluded.threshold,
-                    in_report=excluded.in_report, updated_at=excluded.updated_at
+                    in_report=excluded.in_report, room=excluded.room,
+                    updated_at=excluded.updated_at
                 """,
                 (key, did, device, name, 1 if enabled else 0, int(threshold),
-                 1 if in_report else 0, now),
+                 1 if in_report else 0, str(room or ""), now),
             )
 
     def delete_consumable_config(self, key: str) -> None:

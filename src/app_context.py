@@ -214,7 +214,7 @@ class AppContext:
             options.get("threshold", DEFAULT_CONSUMABLE_THRESHOLD)
             or DEFAULT_CONSUMABLE_THRESHOLD
         )
-        configs = self.storage.all_consumable_configs()
+        configs = self.consumable_configs()
         try:
             items = self.build_provider().fetch_consumables()
         except Exception:
@@ -315,6 +315,70 @@ class AppContext:
     def consumables_view(self) -> tuple[list[Consumable], Optional[datetime]]:
         with self._lock:
             return list(self._consumables_cache), self._consumables_at
+
+    def device_room_map(self) -> dict[str, str]:
+        """从已缓存的设备列表取 did -> 房间映射，无房间的统一归到「其他」。"""
+        with self._lock:
+            devices = list(self._devices_cache)
+        return {
+            d.did: (str(getattr(d, "room", "") or "").strip()
+                    or str((d.raw or {}).get("group") or "").strip()
+                    or "其他")
+            for d in devices
+        }
+
+    def consumable_configs(self) -> dict[str, dict]:
+        """合并数据库与 config.yaml 中的单项耗材配置（数据库优先）。"""
+        cfg = self.runtime.snapshot()
+        items = (((cfg.get("notify") or {}).get("consumable") or {}).get("items") or [])
+        out: dict[str, dict] = {}
+        if isinstance(items, list):
+            for row in items:
+                if not isinstance(row, dict) or not str(row.get("key") or "").strip():
+                    continue
+                out[str(row["key"])] = {
+                    "key": str(row["key"]),
+                    "did": str(row.get("did") or ""),
+                    "device": str(row.get("device") or ""),
+                    "name": str(row.get("name") or ""),
+                    "enabled": 1 if row.get("enabled", True) else 0,
+                    "threshold": int(row.get("threshold", 20) or 20),
+                    "in_report": 1 if row.get("in_report", True) else 0,
+                    "room": str(row.get("room") or ""),
+                }
+        out.update(self.storage.all_consumable_configs())
+        return out
+
+    def sync_config_file(self, keys, *, extra: Optional[dict] = None,
+                         consumable_items: Optional[list[dict]] = None) -> str:
+        """把 Web 保存的设置同步写回 config.yaml；失败只记日志，不影响数据库生效。"""
+        import os
+
+        if os.environ.get("MI_NOTIFIER_NO_CONFIG_WRITEBACK") == "1":
+            return ""
+        from .config import _set as cfg_set, update_config_file
+        from .runtime_config import OVERRIDABLE
+
+        # 密钥类不落明文配置文件，继续只留在数据库 settings 表中
+        secrets = {"bark_key", "ha_token"}
+        updates: dict[str, Any] = {}
+        for key in keys:
+            path = OVERRIDABLE.get(key, (None, None))[0]
+            if path and key not in secrets:
+                updates[path] = self.runtime.get(path)
+        for path, value in (extra or {}).items():
+            updates[path] = value
+        if consumable_items is not None:
+            updates["notify.consumable.items"] = consumable_items
+        if not updates:
+            return ""
+        ok, msg = update_config_file(self._cfg_path, updates)
+        if ok:
+            for path, value in updates.items():
+                cfg_set(self.base_cfg, path, value)
+        else:
+            log.warning("%s；配置仍保存在数据库中，本次生效不受影响", msg)
+        return msg
 
     def run_check(self, notify: bool = True, dry_run: bool = False) -> tuple[CheckResult, list[Event], str]:
         """执行一次检测。

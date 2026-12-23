@@ -117,9 +117,17 @@
   {% else %}<div class="muted">暂无事件。</div>{% endif %}
 </div>
 
-{% if consumables %}
+{% if consumables_total %}
 <div class="card">
   <h2>耗材与电池</h2>
+  {% if consumable_rooms %}
+  <div class="room-tabs" id="consumable-room-tabs">
+    <a class="room-tab {{ 'active' if not room }}" data-keep-scroll href="{{ url_for('index', trend=trend_hours) }}">全部<span class="count">{{ consumables_total }}</span></a>
+    {% for r, n in consumable_rooms %}
+    <a class="room-tab {{ 'active' if room == r }}" data-keep-scroll href="{{ url_for('index', room=r, trend=trend_hours) }}">{{ r }}<span class="count">{{ n }}</span></a>
+    {% endfor %}
+  </div>
+  {% endif %}
   <table>
     <tr><th>设备</th><th>耗材</th><th>剩余</th><th>预计可用</th></tr>
     {% for c in consumables %}
@@ -142,7 +150,7 @@
   </table>
   <div class="muted" style="margin-top:8px">
     数据来自米家云端，每天 09:00 刷新一次{% if consumables_at %}（最近 {{ consumables_at.strftime('%m-%d %H:%M') }}）{% endif %}。
-    剩余低于阈值时会推送提醒，阈值在「通知设置」里调整。
+    按房间分页展示；剩余低于阈值时会推送提醒，各项阈值可在「推送与耗材提醒」里调整。
   </div>
 </div>
 {% endif %}

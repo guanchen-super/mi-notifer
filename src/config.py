@@ -238,6 +238,39 @@ def _safe_get(cfg: dict, path: str, default: Any = None) -> Any:
         return default
 
 
+def update_config_file(path: str | Path | None, updates: dict[str, Any]) -> tuple[bool, str]:
+    """把 Web 保存的配置原子写回 config.yaml。
+
+    updates 为点分配置路径 -> 值；只更新传入的键，其余键保持原值。
+    绝不改动 config.example.yaml；目标文件不存在时以示例配置播种，
+    避免生成一份缺少默认项的残缺配置。
+    """
+    target = Path(path) if path else DEFAULT_CONFIG_PATH
+    if target.name == "config.example.yaml":
+        target = target.parent / "config.yaml"
+    try:
+        if target.exists():
+            text = target.read_text(encoding="utf-8")
+        else:
+            example = target.parent / "config.example.yaml"
+            text = example.read_text(encoding="utf-8") if example.exists() else "{}\n"
+        data = yaml.safe_load(text)
+        if not isinstance(data, dict):
+            data = {}
+        for dotted, value in updates.items():
+            _set(data, dotted, value)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(
+            yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, target)
+        return True, str(target)
+    except (OSError, yaml.YAMLError) as exc:
+        return False, f"写回配置文件失败（{target}）：{exc}"
+
+
 def public_config(cfg: dict) -> dict:
     """去掉敏感信息，用于 --check 输出"""
     out = deepcopy(cfg)

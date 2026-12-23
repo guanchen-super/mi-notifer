@@ -87,6 +87,35 @@ def _sparkline(series: list[dict], width: float = 100.0, height: float = 30.0) -
     }
 
 
+OTHER_ROOM = "其他"
+
+
+def _room_of_device(dev) -> str:
+    """设备所属房间：云端房间优先，缺失时回退分组，仍无则统一归入「其他」。"""
+    return (str(getattr(dev, "room", "") or "").strip()
+            or str((getattr(dev, "raw", None) or {}).get("group") or "").strip()
+            or OTHER_ROOM)
+
+
+def _room_of_consumable(item, did_room: dict[str, str]) -> str:
+    """耗材所属房间：优先拉取时的房间，缺失时按 did 回查，仍无则归入「其他」。"""
+    return (str(getattr(item, "room", "") or "").strip()
+            or str(did_room.get(getattr(item, "did", ""), "") or "").strip()
+            or OTHER_ROOM)
+
+
+def _room_tabs(items, room_of, selected: str) -> tuple[list[tuple[str, int]], str]:
+    """按动态房间数据生成页签列表 [(房间, 数量)]，「其他」排最后。"""
+    counts: dict[str, int] = {}
+    for item in items:
+        room = str(room_of(item) or "").strip() or OTHER_ROOM
+        counts[room] = counts.get(room, 0) + 1
+    tabs = sorted(counts.items(), key=lambda kv: (kv[0] == OTHER_ROOM, kv[0]))
+    if selected and selected not in counts:
+        selected = ""
+    return tabs, selected
+
+
 def create_app(ctx: AppContext) -> Flask:
     app = Flask(__name__, template_folder="templates")
     secret = ctx.storage.get_setting(SECRET_KEY_SETTING)
@@ -312,6 +341,15 @@ def create_app(ctx: AppContext) -> Flask:
         hours = {"24": 24, "72": 72, "168": 168}.get(request.args.get("trend", "24"), 24)
         series = ctx.storage.check_series(active, hours=hours, points=48)
         consumables, consumables_at = ctx.consumables_view()
+        did_room = ctx.device_room_map()
+        room = str(request.args.get("room", "") or "").strip()
+        room_tabs, room = _room_tabs(
+            consumables, lambda c: _room_of_consumable(c, did_room), room
+        )
+        shown_consumables = [
+            c for c in consumables
+            if not room or _room_of_consumable(c, did_room) == room
+        ]
         return render_template(
             "index.html",
             user=session.get("user"),
@@ -323,7 +361,10 @@ def create_app(ctx: AppContext) -> Flask:
             trend_hours=hours,
             trend_points=len(series),
             spark=_sparkline(series),
-            consumables=consumables,
+            consumables=shown_consumables,
+            consumables_total=len(consumables),
+            consumable_rooms=room_tabs,
+            room=room,
             consumables_at=consumables_at,
             health=ctx.health_view(),
             schedule=ctx.schedule_text,
@@ -343,6 +384,11 @@ def create_app(ctx: AppContext) -> Flask:
         cached_devices, fetch_error = ctx.devices_view(force_refresh=force)
         devices_copy = copy.deepcopy(cached_devices)
         devices_copy, report = ctx.resolver.apply(devices_copy)
+        room = str(request.args.get("room", "") or "").strip()
+        room_tabs, room = _room_tabs(devices_copy, _room_of_device, room)
+        devices_total = len(devices_copy)
+        if room:
+            devices_copy = [d for d in devices_copy if _room_of_device(d) == room]
         profiles = ctx.storage.all_profiles()
         # 档案 -> 关联设备数：档案和设备是 N:1，分开成两个页签后必须给出对应关系，
         # 否则用户会以为"档案页里的行"就是设备本身。
@@ -374,6 +420,9 @@ def create_app(ctx: AppContext) -> Flask:
             alias_counts=alias_counts,
             active=active,
             tab=tab,
+            room=room,
+            room_tabs=room_tabs,
+            devices_total=devices_total,
             error=fetch_error,
             # 有房间信息时分组只读（以云端为准），没有时沿用档案分组
             rooms_available=any(str(getattr(d, "room", "") or "").strip()
@@ -638,6 +687,7 @@ def create_app(ctx: AppContext) -> Flask:
                 ctx.runtime.set("ha_token", ha_token)
             elif clear:
                 ctx.runtime.set("ha_token", "")
+            ctx.sync_config_file(["provider", "ha_url", "ha_token"])
             ctx.refresh_login_service()
             ctx.invalidate_devices_cache()  # 切数据源后旧设备列表不能再展示
             active = target
@@ -840,14 +890,17 @@ def create_app(ctx: AppContext) -> Flask:
             else:
                 for key, value in pending:
                     ctx.runtime.set(key, value)
+                extra = None
                 if interval_submitted:
                     if clear_interval:
                         ctx.runtime.clear("check_interval_minutes")
+                        extra = {"detection.interval_minutes": 0}
                     text = ctx.reschedule_check(ctx.runtime.snapshot()["detection"])
                     where = "已生效" if ctx.scheduler is not None else "重启后生效"
                     message = f"配置已保存，检测周期：{text}（{where}）"
                 else:
                     message = "配置已保存，下一次检测起生效"
+                ctx.sync_config_file([k for k, _ in pending], extra=extra)
         cfg = ctx.runtime.snapshot()
         # 环境变量优先级高于 config.yaml：把正在覆盖的项摆出来，
         # 否则"改了配置文件没生效"永远是个谜。
@@ -966,7 +1019,8 @@ def create_app(ctx: AppContext) -> Flask:
                 device = request.form.get(p + "device", "").strip()
                 name = request.form.get(p + "name", "").strip()
                 key = request.form.get(p + "key", "").strip()
-                if not (did or device or name or key):
+                room_val = request.form.get(p + "room", "").strip()
+                if not (did or device or name or key or room_val):
                     continue
                 if not name:
                     errors.append(f"第 {i + 1} 行耗材名称不能为空")
@@ -985,6 +1039,7 @@ def create_app(ctx: AppContext) -> Flask:
                     request.form.get(p + "enabled") == "on",
                     threshold,
                     request.form.get(p + "in_report") == "on",
+                    room_val,
                 ))
 
             if errors:
@@ -996,6 +1051,11 @@ def create_app(ctx: AppContext) -> Flask:
                     ctx.runtime.set(key, value)
                 for row in updates:
                     ctx.storage.save_consumable_config(*row)
+                ctx.sync_config_file(
+                    ["push_enabled"] + [k for k, _ in pending],
+                    # 只提交当前房间页签的行，回写时用合并后的全量配置，避免丢掉其他房间
+                    consumable_items=list(ctx.consumable_configs().values()),
+                )
                 ctx.reschedule_push_jobs()
                 message = (
                     "配置已保存，下一次检测起生效" if master else
@@ -1003,35 +1063,45 @@ def create_app(ctx: AppContext) -> Flask:
                 )
 
         st = ctx.push_gate.settings()
-        saved = ctx.storage.all_consumable_configs()
+        saved = ctx.consumable_configs()
         cached, _ = ctx.consumables_view()
+        did_room = ctx.device_room_map()
         rows_map: dict[str, dict] = {}
         for c in cached:
             key = consumable_key(c)
             rows_map[key] = {
                 "key": key, "did": c.did, "device": c.device, "name": c.name,
                 "enabled": True, "threshold": DEFAULT_CONSUMABLE_THRESHOLD,
-                "in_report": True,
+                "in_report": True, "room": _room_of_consumable(c, did_room),
             }
         for key, conf in saved.items():
             row = rows_map.get(key, {
                 "key": key, "did": conf["did"] or "", "device": conf["device"] or "",
                 "name": conf["name"] or "", "enabled": True,
                 "threshold": DEFAULT_CONSUMABLE_THRESHOLD, "in_report": True,
+                "room": str(conf.get("room") or "") or OTHER_ROOM,
             })
             row.update({
                 "enabled": bool(conf["enabled"]),
                 "threshold": int(conf["threshold"]),
                 "in_report": bool(conf["in_report"]),
             })
+            if not row["room"] and conf.get("room"):
+                row["room"] = str(conf["room"])
             rows_map[key] = row
         consumables = sorted(rows_map.values(),
-                             key=lambda r: (str(r["device"]), str(r["name"])))
+                             key=lambda r: (str(r["room"]), str(r["device"]), str(r["name"])))
+        room = str(request.args.get("room", "") or "").strip()
+        room_tabs, room = _room_tabs(consumables, lambda r: r["room"], room)
+        shown = [r for r in consumables if not room or r["room"] == room]
         return render_template(
             "push_settings.html",
             user=session.get("user"),
             settings=st,
-            consumables=consumables,
+            consumables=shown,
+            consumables_total=len(consumables),
+            room_tabs=room_tabs,
+            room=room,
             message=message,
             error=error,
         )

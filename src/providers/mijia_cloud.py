@@ -191,6 +191,7 @@ class MijiaCloudProvider(DeviceProvider):
         """
         api = self._get_api()
         items = mijia_compat.list_consumables(api)
+        rooms = self._room_map()
         out: list[Consumable] = []
         for item in items:
             if not isinstance(item, dict):
@@ -216,6 +217,7 @@ class MijiaCloudProvider(DeviceProvider):
                     state=_to_int(detail.get("state")),
                     is_battery=str(detail.get("type_name") or "").strip().lower() == "battery",
                     online=bool(item.get("is_online", True)),
+                    room=rooms.get(did, ""),
                 ))
         log.info("拉取到 %d 项耗材信息", len(out))
         return out
