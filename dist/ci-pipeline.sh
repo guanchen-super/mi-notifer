@@ -69,8 +69,10 @@ ensure_base_image
 
 if [ "$MODE" = "build" ]; then
   echo "=== 验证镜像可构建（不登录、不推送）==="
+  # 构建失败或成功都清理临时验证镜像，避免本地/CI 留下无用镜像
+  trap 'docker rmi mi-notifier:ci >/dev/null 2>&1 || true' EXIT
   docker build -t mi-notifier:ci .
-  echo "=== 镜像构建验证完成 ==="
+  echo "=== 镜像构建验证完成，已清理临时镜像 mi-notifier:ci ==="
   exit 0
 fi
 
