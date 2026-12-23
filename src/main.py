@@ -342,7 +342,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             # 没挂载/没创建时用的回退值：能启动，但用户的修改不会落在这里
             log.warning(
                 "未找到 config.yaml，正在使用示例配置；改动不会保存，"
-                "建议创建 %s（或运行 dist/deploy-on-nas.sh）",
+                "建议创建 %s（可从 config.example.yaml 复制）",
                 args.config or cfgmod.DEFAULT_CONFIG_PATH,
             )
     except Exception as exc:  # 日志用，不能因此影响启动

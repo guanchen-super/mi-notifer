@@ -2,7 +2,8 @@
 # 共享发布流程：tag 与 release 两个 workflow 都调用本脚本，改逻辑只改这一处。
 #
 #   sh dist/ci-pipeline.sh test      仅静态检查 + 回归测试（不构建镜像）
-#   sh dist/ci-pipeline.sh release   release 分支提交或 v* 标签：上面全部 + 构建并推送镜像
+#   sh dist/ci-pipeline.sh build     上面全部 + 验证镜像可构建（不登录、不推送）
+#   sh dist/ci-pipeline.sh release   v* 标签：上面全部 + 登录并推送镜像
 #
 # 检出代码由调用方 workflow 完成（用 Gitea 内网地址克隆，避免 github 下载超时）。
 # 本脚本在仓库根目录运行。
@@ -10,8 +11,8 @@ set -eu
 
 MODE="${1:-test}"
 case "$MODE" in
-  test|release) ;;
-  *) echo "用法: sh dist/ci-pipeline.sh [test|release]" >&2; exit 2 ;;
+  test|build|release) ;;
+  *) echo "用法: sh dist/ci-pipeline.sh [test|build|release]" >&2; exit 2 ;;
 esac
 
 echo "=== 检查 Python ==="
@@ -26,8 +27,50 @@ ruff check src
 echo "=== 回归测试 ==="
 python3 -m pytest -q
 
-if [ "$MODE" != "release" ]; then
+if [ "$MODE" = "test" ]; then
   echo "=== ci 完成（普通提交不构建镜像）==="
+  exit 0
+fi
+
+# NAS runner 直连 registry-1.docker.io 常因 IPv6 解析超时（i/o timeout），
+# 优先复用本地镜像，其次从 docker.1ms.run 加速器拉取并打回原 tag；
+# Dockerfile 的 FROM 必须与 BASE 一致。
+ensure_base_image() {
+  BASE="python:3.12-slim-bookworm"
+  MIRROR="docker.1ms.run/library/python:3.12-slim-bookworm"
+  if docker image inspect "$BASE" >/dev/null 2>&1; then
+    echo "本地已有 $BASE，跳过拉取"
+    return 0
+  fi
+  # 本地已有带加速器前缀的镜像时直接复用，不联网
+  if docker image inspect "$MIRROR" >/dev/null 2>&1; then
+    docker tag "$MIRROR" "$BASE"
+    echo "复用本地镜像 $MIRROR → $BASE"
+    return 0
+  fi
+  for src in \
+    "$MIRROR" \
+    docker.xuanyuan.me/library/python:3.12-slim-bookworm \
+    "$BASE"; do
+    echo "=== 拉取基础镜像：$src ==="
+    if docker pull "$src"; then
+      if [ "$src" != "$BASE" ]; then
+        docker tag "$src" "$BASE"
+        echo "已打回原 tag：$BASE"
+      fi
+      return 0
+    fi
+  done
+  echo "基础镜像拉取失败：请在 runner 的 docker.json 配置 registry-mirrors" >&2
+  return 1
+}
+
+ensure_base_image
+
+if [ "$MODE" = "build" ]; then
+  echo "=== 验证镜像可构建（不登录、不推送）==="
+  docker build -t mi-notifier:ci .
+  echo "=== 镜像构建验证完成 ==="
   exit 0
 fi
 

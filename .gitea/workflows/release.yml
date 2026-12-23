@@ -1,10 +1,9 @@
 name: release
 
-# 仅在 release 分支有提交时触发：静态检查 + 回归测试通过后，构建并推送镜像。
-# 与 tag.yml 共用 dist/ci-pipeline.sh，改流程只需改那一个脚本，不用改两处。
+# 仅在 release 分支有提交时触发：静态检查 + 回归测试 + 验证镜像可构建，
+# 不登录 registry、不推送镜像。镜像发布由 tag.yml（推送 v* 标签）负责。
 #
-# 镜像任务需要 runner 能访问 Docker（挂载 /var/run/docker.sock），
-# 并配置 secret REGISTRY_TOKEN（GitHub PAT，需 write:packages 权限）。
+# 镜像任务需要 runner 能访问 Docker（挂载 /var/run/docker.sock）。
 
 on:
   push:
@@ -27,8 +26,5 @@ jobs:
           set -eu
           git clone "http://x-access-token:${GITHUB_TOKEN}@gitea:3000/${GITHUB_REPOSITORY}.git" .
           git checkout "$GITHUB_SHA"
-      - name: 检查、测试并推送镜像
-        env:
-          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: sh dist/ci-pipeline.sh release
+      - name: 检查、测试并验证镜像可构建（不推送）
+        run: sh dist/ci-pipeline.sh build

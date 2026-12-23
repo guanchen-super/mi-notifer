@@ -1,8 +1,16 @@
-.git
-.gitignore
-data/*
-!data/.gitkeep
-*.md
-.env
-__pycache__
-*.pyc
+# ============================================================
+# Docker 构建上下文白名单
+# ------------------------------------------------------------
+# 适用范围：仅作用于 docker build 的构建上下文（不参与 Git 版本控制）；
+#           Git 仓库的忽略规则见 .gitignore。
+# 优先级：Docker 自上而下匹配，后面的规则覆盖前面的规则；「!」表示放行。
+#         只放行运行镜像必需的文件，避免 .env、数据库、文档与缓存进入上下文。
+# ============================================================
+*
+!Dockerfile
+!requirements.txt
+!config/
+!config/config.example.yaml
+!docker-entrypoint.sh
+!src/
+!src/**
