@@ -15,6 +15,15 @@ from .login_service import LoginService
 from .models import CheckResult, Consumable, Event
 from .notifiers import build_notifiers
 from .profiles import ProfileResolver
+from .push_gate import (
+    DEFAULT_CONSUMABLE_THRESHOLD,
+    DEFAULT_THRESHOLD_REPORT_TIME,
+    PushGate,
+    PushReport,
+    consumable_key,
+    format_hhmm,
+    parse_hhmm,
+)
 from .reporter import Reporter
 from .runtime_config import RuntimeConfig
 from .storage import Storage
@@ -48,6 +57,7 @@ class AppContext:
         self.detector.set_runtime(self.runtime)
         self.reporter = Reporter(self.runtime.snapshot(), self.storage)
         self.resolver = ProfileResolver(self.storage)
+        self.push_gate = PushGate(self.runtime, self.storage)
 
         self._cfg_path = config_path
         self._lock = threading.Lock()
@@ -171,24 +181,28 @@ class AppContext:
                 "请到后台「扫码登录」页重新扫码，否则到期后所有检测都会失败。"
             ),
         )
-        sent = False
-        for notifier in build_notifiers(self.runtime.snapshot()):
-            if notifier.should_send(event) and notifier.send(event):
-                sent = True
-                break
         try:
-            self.storage.record_event(event, notified=sent)
+            eid = self.storage.record_event(
+                event, notified=0 if self.push_gate.enabled else 2
+            )
         except Exception:
             log.exception("认证提醒落库失败")
+            eid = None
+        self.push_gate.submit(
+            [PushReport.from_event(event, eid)],
+            notifiers=build_notifiers(self.runtime.snapshot()),
+        )
 
     # 同一天内同一批耗材只提醒一次：meta 里存「日期 + 集合指纹」
     CONSUMABLE_META = "consumable_reminded"
 
-    def check_consumables(self, notify: bool = True) -> list[Consumable]:
-        """每日一次：耗材/电池剩余不足时推送。
+    def check_consumables(self, notify: bool = True, scheduled: bool = False) -> list[Consumable]:
+        """低频检查耗材/电池：按每项耗材的阈值生成阈值报告。
 
         米家这个接口是按家庭遍历的（一个账号几个家庭就是几次请求），
         所以只能低频调用，不能跟着 5 分钟一轮的检测跑。
+        scheduled=True 由调度器在界面设定的时间调用；其他报告会携带阈值信息
+        一并推送，没有别的报告时只在该时间点推送一次独立阈值报告。
         """
         cfg = self.runtime.snapshot()
         options = ((cfg.get("notify") or {}).get("consumable") or {})
@@ -196,7 +210,11 @@ class AppContext:
             return []
         if self.runtime.active_provider() != "mijia_cloud":
             return []
-        threshold = int(options.get("threshold", 20) or 0)
+        default_threshold = int(
+            options.get("threshold", DEFAULT_CONSUMABLE_THRESHOLD)
+            or DEFAULT_CONSUMABLE_THRESHOLD
+        )
+        configs = self.storage.all_consumable_configs()
         try:
             items = self.build_provider().fetch_consumables()
         except Exception:
@@ -215,13 +233,34 @@ class AppContext:
         if not items:
             return []
 
-        # state 是米家给的权威判定（3 不足 / 4 耗尽）；百分比只作补充。
-        # 离线设备的数据可能是很久以前的快照，除已耗尽外不参与告警，避免天天重推。
-        low = [
-            c for c in items
-            if c.depleted
-            or (c.online and (c.low or (c.percent is not None and c.percent <= threshold)))
-        ]
+        # 每项耗材单独判断是否达到阈值；state 是米家给的权威判定（3 不足 / 4 耗尽），
+        # 百分比只作补充。离线设备的数据可能是很久以前的快照，除已耗尽外不参与告警。
+        low: list[Consumable] = []
+        lines: list[str] = []
+        threshold_reports: list[PushReport] = []
+        for c in items:
+            key = consumable_key(c)
+            conf = configs.get(key)
+            enabled = True if conf is None else bool(conf["enabled"])
+            threshold = default_threshold if conf is None else int(conf["threshold"])
+            in_report = True if conf is None else bool(conf["in_report"])
+            if not enabled:
+                continue
+            if not (c.depleted or (c.online and (
+                    c.low or (c.percent is not None and c.percent <= threshold)))):
+                continue
+            low.append(c)
+            line = f"{c.describe()}（提醒阈值 {threshold}%）"
+            lines.append(line)
+            if in_report:
+                threshold_reports.append(PushReport(
+                    device_key=f"consumable:{key}", kind="consumable_low",
+                    title=line, message=line,
+                    detail={"key": key, "did": c.did, "device": c.device,
+                            "name": c.name, "percent": c.percent,
+                            "threshold": threshold, "in_report": True},
+                    report_type="threshold",
+                ))
         if not low:
             return []
 
@@ -235,27 +274,43 @@ class AppContext:
             return low
         self.storage.set_meta(self.CONSUMABLE_META, stamp)
 
-        lines = [c.describe() for c in low]
-        message = "；".join(lines[:8])
-        if len(lines) > 8:
-            message += f"；另有 {len(lines) - 8} 项"
+        shown = lines if threshold_reports else [c.describe() for c in low]
+        message = "；".join(shown[:8])
+        if len(shown) > 8:
+            message += f"；另有 {len(shown) - 8} 项"
         event = Event(
             kind="consumable_low",
             title=f"{len(low)} 项耗材需要更换",
             message=message + "。可在米家 App「设备耗材」中查看或重置。",
             detail={"items": [c.describe() for c in low]},
         )
-        sent = False
-        for notifier in build_notifiers(cfg):
-            if notifier.should_send(event) and notifier.send(event):
-                sent = True
-                break
+        gate_on = self.push_gate.enabled
         try:
-            self.storage.record_event(event, notified=sent)
+            eid = self.storage.record_event(
+                event, notified=0 if (gate_on and threshold_reports) else 2
+            )
         except Exception:
             log.exception("耗材提醒落库失败")
-        log.info("已推送耗材提醒：%d 项（送达=%s）", len(low), sent)
+            eid = None
+        if threshold_reports:
+            for r in threshold_reports:
+                r.event_id = eid
+            due = (not scheduled) or self._threshold_time_due()
+            pushed = self.push_gate.submit(
+                threshold_reports, notifiers=build_notifiers(cfg),
+                notify=notify, standalone_due=due,
+            )
+            log.info("耗材阈值报告已提交：%d 项，本次推送 %d 条",
+                     len(threshold_reports), len(pushed))
         return low
+
+    def _threshold_time_due(self, now: Optional[datetime] = None) -> bool:
+        st = self.push_gate.settings()
+        due = parse_hhmm(st["threshold_report_time"])
+        if due is None:
+            return True
+        now = now or datetime.now()
+        return now.time().replace(microsecond=0) >= due
 
     def consumables_view(self) -> tuple[list[Consumable], Optional[datetime]]:
         with self._lock:
@@ -307,13 +362,15 @@ class AppContext:
                 log.exception("生成报告失败，本轮继续推送与落库")
                 report = ""
 
-            # 事件统一落库（无论是否推送），否则历史/事件页永远为空。
+            # 事件统一落库（无论是否推送），拿到 event_id 供推送门控标记送达/丢弃。
             # dry_run 是预览，不落库。
             # notifiers 在循环外只构建一次：snapshot() 每次都全量读 settings 表，
             # 放在循环内会按事件数重复查库。
             notifiers = build_notifiers(self.runtime.snapshot()) if notify else []
-            # 先补发上一轮没送达的告警，再处理本轮新事件
-            if notifiers and not dry_run:
+            gate_on = self.push_gate.enabled
+            in_quiet = self.push_gate.in_quiet()
+            # 总开关关闭或屏蔽时段内不补发上一轮未送达的告警
+            if notifiers and not dry_run and gate_on and not in_quiet:
                 self._retry_pending(notifiers)
 
             # 同一轮多台设备离线时合并成一条摘要：Bark 连发会被限流，
@@ -325,36 +382,40 @@ class AppContext:
                 if len(offline_events) >= self.OFFLINE_DIGEST_MIN:
                     digest = self._build_digest(offline_events)
                     covered = {id(e) for e in offline_events}
-            digest_sent = False
-            if digest is not None:
-                for notifier in notifiers:
-                    if notifier.should_send(digest) and notifier.send(digest):
-                        digest_sent = True
-                        break
-                try:
-                    self.storage.record_event(digest, notified=digest_sent)
-                except Exception:
-                    log.exception("事件落库失败：%s", digest.kind)
-
-            for event in events:
-                if id(event) in covered:
-                    # 摘要已经代表这几条，不再逐条推送，但入库时标记实际送达情况
-                    sent = digest_sent
-                else:
-                    sent = False
-                    for notifier in notifiers:
-                        if notifier.should_send(event) and notifier.send(event):
-                            sent = True
-                            break
-                    # 心跳失败说明"存活证明"没送出去：必须显式报错，
-                    # 否则服务静默死掉时用户什么也收不到，却以为一切正常。
-                    if not sent and event.kind == "heartbeat" and not dry_run:
-                        log.warning("心跳通知未能送达（Bark 未启用或推送失败），请检查通知设置")
-                if not dry_run:
+            records: list[tuple[Event, Optional[int]]] = []
+            covered_ids: list[int] = []
+            if not dry_run:
+                for event in events:
                     try:
-                        self.storage.record_event(event, notified=sent)
+                        eid = self.storage.record_event(event, notified=0 if gate_on else 2)
                     except Exception:
                         log.exception("事件落库失败：%s", event.kind)
+                        eid = None
+                    if id(event) in covered:
+                        if eid:
+                            covered_ids.append(eid)
+                        continue  # 由摘要统一代表，摘要送达时一并标记
+                    records.append((event, eid))
+                if digest is not None:
+                    digest.detail["covered_event_ids"] = covered_ids
+                    try:
+                        eid = self.storage.record_event(digest, notified=0 if gate_on else 2)
+                    except Exception:
+                        log.exception("事件落库失败：%s", digest.kind)
+                        eid = None
+                    records.append((digest, eid))
+            if not dry_run and notifiers:
+                reports = [PushReport.from_event(ev, eid) for ev, eid in records]
+                pushed = self.push_gate.submit(
+                    reports, notifiers=notifiers, notify=notify, standalone_due=False
+                )
+                pushed_titles = {e.title for e in pushed}
+                if gate_on and not in_quiet and any(
+                        e.kind == "heartbeat" and e.title not in pushed_titles
+                        for e, _ in records):
+                    # 心跳失败说明"存活证明"没送出去：必须显式报错，
+                    # 否则服务静默死掉时用户什么也收不到，却以为一切正常。
+                    log.warning("心跳通知未能送达（Bark 未启用或推送失败），请检查通知设置")
 
             # 历史清理与"是否推送"无关：只要有真实检测（非预览）就该执行。
             # 原条件是 notify and not dry_run，CLI 里 notify=False 的非预览调用
@@ -418,6 +479,25 @@ class AppContext:
         self.schedule_raw = raw
         log.info("检测周期已更新：%s（%s）", text, raw)
         return text
+
+    def reschedule_push_jobs(self) -> str:
+        """按界面设定的独立阈值报告推送时间热替换耗材检查任务。"""
+        from apscheduler.triggers.cron import CronTrigger
+
+        hhmm = format_hhmm(self.push_gate.settings()["threshold_report_time"]) \
+            or DEFAULT_THRESHOLD_REPORT_TIME
+        hour, minute = (int(x) for x in hhmm.split(":"))
+        if self.scheduler is not None:
+            try:
+                tz = str(self.runtime.get("detection.timezone", "Asia/Shanghai"))
+                self.scheduler.reschedule_job(
+                    "check_consumables",
+                    trigger=CronTrigger(hour=hour, minute=minute, timezone=tz),
+                )
+                log.info("独立耗材阈值报告推送时间已更新为 %s", hhmm)
+            except Exception as exc:
+                log.warning("热更新耗材检查时间失败（重启后生效）：%s", exc)
+        return hhmm
 
     def _build_digest(self, events: list[Event]) -> Event:
         """把同一轮的多条离线事件合成一条摘要"""

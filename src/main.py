@@ -236,9 +236,23 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
 
     def consumable_job() -> None:
         try:
-            ctx.check_consumables()
+            ctx.check_consumables(scheduled=True)
         except Exception as exc:
             log.exception("耗材检查任务异常：%s", exc)
+
+    def push_flush_job() -> None:
+        """每分钟冲刷一次推送队列：屏蔽时段结束后发最新报告、到点发独立阈值报告。"""
+        try:
+            ctx.push_gate.tick()
+        except Exception as exc:
+            log.exception("推送队列检查异常：%s", exc)
+
+    from .push_gate import DEFAULT_THRESHOLD_REPORT_TIME, format_hhmm
+
+    hhmm = format_hhmm(
+        ctx.runtime.get("notify.push.threshold_report_time", DEFAULT_THRESHOLD_REPORT_TIME)
+    ) or DEFAULT_THRESHOLD_REPORT_TIME
+    cons_hour, cons_minute = (int(x) for x in hhmm.split(":"))
 
     scheduler = BackgroundScheduler(timezone=tz)
     # 暴露给 AppContext：Web 改检测周期时用它热替换任务，不必重启容器
@@ -251,20 +265,26 @@ def start_scheduler(ctx: AppContext, cfg: dict) -> BackgroundScheduler:
         trigger=CronTrigger.from_crontab("0 4 * * *", timezone=tz),
         id="refresh_token", max_instances=1, coalesce=True,
     )
-    # 耗材/电池预警放早上 9 点：这个接口按家庭遍历，米家有频控，
-    # 只能低频调用，不能挂到 5 分钟一轮的检测上。
+    # 耗材/电池预警按界面设定的时间运行（默认 09:00）：该接口按家庭遍历，
+    # 米家有频控，只能低频调用，不能挂到 5 分钟一轮的检测上。
     scheduler.add_job(
         consumable_job,
-        trigger=CronTrigger.from_crontab("0 9 * * *", timezone=tz),
+        trigger=CronTrigger(hour=cons_hour, minute=cons_minute, timezone=tz),
         id="check_consumables", max_instances=1, coalesce=True,
     )
+    scheduler.add_job(
+        push_flush_job,
+        trigger=CronTrigger.from_crontab("* * * * *", timezone=tz),
+        id="push_flush", max_instances=1, coalesce=True,
+    )
     scheduler.start()
-    # 启动时也先跑一遍，避免部署完要等一整天；但这三个任务都要打外部 API
+    # 启动时也先跑一遍，避免部署完要等一整天；但这些任务都要打外部 API
     # （米家云/HA），串行执行最坏能拖 40s 以上。原来它们在 app.run 之前同步跑，
     # 这段时间 Web 端口根本没在监听，浏览器直接连接被拒。改到后台线程顺序执行，
     # 端口立刻可用，检测结果随后由页面轮询/刷新看到。
     def _bootstrap() -> None:
-        for name, fn in (("自动续期", refresh_job), ("耗材检查", consumable_job), ("首次检测", job)):
+        for name, fn in (("自动续期", refresh_job), ("耗材检查", consumable_job),
+                         ("推送队列检查", push_flush_job), ("首次检测", job)):
             try:
                 fn()
             except Exception as exc:  # 三个任务内部已各自捕获，这里兜底

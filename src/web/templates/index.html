@@ -107,7 +107,8 @@
       <td>{{ event_label(e.kind) }}</td>
       <td>{{ e.title }}</td>
       <td>
-        {% if e.notified %}<span class="tag t-online">已送达</span>
+        {% if e.notified == 2 %}<span class="tag t-unknown">已丢弃</span>
+        {% elif e.notified %}<span class="tag t-online">已送达</span>
         {% else %}<span class="tag t-unknown">未送达</span>{% endif %}
       </td>
     </tr>

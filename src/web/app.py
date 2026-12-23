@@ -28,6 +28,12 @@ from ..notifiers import build_notifiers
 from ..notifiers.bark import validate_bark_key, validate_bark_server
 from ..profiles import canonical_name, strip_noise
 from ..providers import build_provider
+from ..push_gate import (
+    DEFAULT_CONSUMABLE_THRESHOLD,
+    consumable_key,
+    format_hhmm,
+    parse_hhmm,
+)
 
 SECRET_KEY_SETTING = "web_secret_key"
 SETUP_TOKEN_SETTING = "web_setup_token"
@@ -919,6 +925,116 @@ def create_app(ctx: AppContext) -> Flask:
             "ok": False,
             "message": "发送失败：" + ("；".join(failed) or "没有可用的渠道"),
         }), 502
+
+    # ---------- 推送与耗材提醒设置 ----------
+    @app.route("/push-settings", methods=["GET", "POST"])
+    @login_required
+    def push_settings():
+        """一键总开关、屏蔽时段、单独阈值报告时间与每项耗材的阈值开关。"""
+        message = ""
+        error = False
+        if request.method == "POST":
+            errors: list[str] = []
+            pending: list[tuple[str, str]] = []
+            master = request.form.get("push_enabled") == "on"
+            # 屏蔽时段仅在推送总开关开启时可配置
+            if master:
+                q_start = request.form.get("quiet_start", "").strip()
+                q_end = request.form.get("quiet_end", "").strip()
+                s, e = parse_hhmm(q_start), parse_hhmm(q_end)
+                if (q_start or q_end) and (s is None or e is None):
+                    errors.append("屏蔽时段起止时间必须同时填写且为 HH:MM 格式")
+                elif s is not None and s == e:
+                    errors.append("屏蔽时段起止时间不能相同")
+                else:
+                    pending.append(("push_quiet_start", format_hhmm(q_start)))
+                    pending.append(("push_quiet_end", format_hhmm(q_end)))
+            t_raw = request.form.get("threshold_report_time", "").strip()
+            if t_raw and parse_hhmm(t_raw) is None:
+                errors.append("单独阈值报告推送时间必须是 HH:MM 格式")
+            else:
+                pending.append(("threshold_report_time", format_hhmm(t_raw)))
+
+            try:
+                rows_count = max(0, min(500, int(request.form.get("consumable_rows", "0"))))
+            except ValueError:
+                rows_count = 0
+            updates: list[tuple] = []
+            for i in range(rows_count):
+                p = f"c_{i}_"
+                did = request.form.get(p + "did", "").strip()
+                device = request.form.get(p + "device", "").strip()
+                name = request.form.get(p + "name", "").strip()
+                key = request.form.get(p + "key", "").strip()
+                if not (did or device or name or key):
+                    continue
+                if not name:
+                    errors.append(f"第 {i + 1} 行耗材名称不能为空")
+                    continue
+                raw_th = request.form.get(p + "threshold", "").strip()
+                try:
+                    threshold = int(raw_th, 10)
+                except ValueError:
+                    errors.append(f"「{name}」的阈值必须是 1 ~ 100 的整数")
+                    continue
+                if not 1 <= threshold <= 100:
+                    errors.append(f"「{name}」的阈值必须在 1 ~ 100 之间")
+                    continue
+                updates.append((
+                    key or f"{did}|{name}", did, device, name,
+                    request.form.get(p + "enabled") == "on",
+                    threshold,
+                    request.form.get(p + "in_report") == "on",
+                ))
+
+            if errors:
+                message = "；".join(errors)
+                error = True
+            else:
+                ctx.push_gate.set_enabled(master)
+                for key, value in pending:
+                    ctx.runtime.set(key, value)
+                for row in updates:
+                    ctx.storage.save_consumable_config(*row)
+                ctx.reschedule_push_jobs()
+                message = (
+                    "配置已保存，下一次检测起生效" if master else
+                    "推送已关闭：所有报告一律丢弃；重新开启后将从初始状态重新开始记录，不补推关闭期间的报告"
+                )
+
+        st = ctx.push_gate.settings()
+        saved = ctx.storage.all_consumable_configs()
+        cached, _ = ctx.consumables_view()
+        rows_map: dict[str, dict] = {}
+        for c in cached:
+            key = consumable_key(c)
+            rows_map[key] = {
+                "key": key, "did": c.did, "device": c.device, "name": c.name,
+                "enabled": True, "threshold": DEFAULT_CONSUMABLE_THRESHOLD,
+                "in_report": True,
+            }
+        for key, conf in saved.items():
+            row = rows_map.get(key, {
+                "key": key, "did": conf["did"] or "", "device": conf["device"] or "",
+                "name": conf["name"] or "", "enabled": True,
+                "threshold": DEFAULT_CONSUMABLE_THRESHOLD, "in_report": True,
+            })
+            row.update({
+                "enabled": bool(conf["enabled"]),
+                "threshold": int(conf["threshold"]),
+                "in_report": bool(conf["in_report"]),
+            })
+            rows_map[key] = row
+        consumables = sorted(rows_map.values(),
+                             key=lambda r: (str(r["device"]), str(r["name"])))
+        return render_template(
+            "push_settings.html",
+            user=session.get("user"),
+            settings=st,
+            consumables=consumables,
+            message=message,
+            error=error,
+        )
 
     # ---------- 报告与历史 ----------
     @app.route("/history")
