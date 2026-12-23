@@ -87,26 +87,30 @@ def _sparkline(series: list[dict], width: float = 100.0, height: float = 30.0) -
     }
 
 
+OTHER_ROOM = "其他"
+
+
 def _room_of_device(dev) -> str:
-    """设备所属房间：云端房间优先，缺失时回退到分组（HA 无房间信息时手填分组）。"""
+    """设备所属房间：云端房间优先，缺失时回退分组，仍无则统一归入「其他」。"""
     return (str(getattr(dev, "room", "") or "").strip()
-            or str((getattr(dev, "raw", None) or {}).get("group") or "").strip())
+            or str((getattr(dev, "raw", None) or {}).get("group") or "").strip()
+            or OTHER_ROOM)
 
 
 def _room_of_consumable(item, did_room: dict[str, str]) -> str:
-    """耗材所属房间：优先使用拉取时写入的房间，缺失时按 did 从设备映射回查。"""
+    """耗材所属房间：优先拉取时的房间，缺失时按 did 回查，仍无则归入「其他」。"""
     return (str(getattr(item, "room", "") or "").strip()
-            or str(did_room.get(getattr(item, "did", ""), "") or "").strip())
+            or str(did_room.get(getattr(item, "did", ""), "") or "").strip()
+            or OTHER_ROOM)
 
 
 def _room_tabs(items, room_of, selected: str) -> tuple[list[tuple[str, int]], str]:
-    """按动态房间数据生成页签列表 [(房间, 数量)]，并规范化当前选中房间。"""
+    """按动态房间数据生成页签列表 [(房间, 数量)]，「其他」排最后。"""
     counts: dict[str, int] = {}
     for item in items:
-        room = str(room_of(item) or "").strip()
-        if room:
-            counts[room] = counts.get(room, 0) + 1
-    tabs = sorted(counts.items(), key=lambda kv: kv[0])
+        room = str(room_of(item) or "").strip() or OTHER_ROOM
+        counts[room] = counts.get(room, 0) + 1
+    tabs = sorted(counts.items(), key=lambda kv: (kv[0] == OTHER_ROOM, kv[0]))
     if selected and selected not in counts:
         selected = ""
     return tabs, selected
@@ -683,6 +687,7 @@ def create_app(ctx: AppContext) -> Flask:
                 ctx.runtime.set("ha_token", ha_token)
             elif clear:
                 ctx.runtime.set("ha_token", "")
+            ctx.sync_config_file(["provider", "ha_url", "ha_token"])
             ctx.refresh_login_service()
             ctx.invalidate_devices_cache()  # 切数据源后旧设备列表不能再展示
             active = target
@@ -885,14 +890,17 @@ def create_app(ctx: AppContext) -> Flask:
             else:
                 for key, value in pending:
                     ctx.runtime.set(key, value)
+                extra = None
                 if interval_submitted:
                     if clear_interval:
                         ctx.runtime.clear("check_interval_minutes")
+                        extra = {"detection.interval_minutes": 0}
                     text = ctx.reschedule_check(ctx.runtime.snapshot()["detection"])
                     where = "已生效" if ctx.scheduler is not None else "重启后生效"
                     message = f"配置已保存，检测周期：{text}（{where}）"
                 else:
                     message = "配置已保存，下一次检测起生效"
+                ctx.sync_config_file([k for k, _ in pending], extra=extra)
         cfg = ctx.runtime.snapshot()
         # 环境变量优先级高于 config.yaml：把正在覆盖的项摆出来，
         # 否则"改了配置文件没生效"永远是个谜。
@@ -1043,6 +1051,11 @@ def create_app(ctx: AppContext) -> Flask:
                     ctx.runtime.set(key, value)
                 for row in updates:
                     ctx.storage.save_consumable_config(*row)
+                ctx.sync_config_file(
+                    ["push_enabled"] + [k for k, _ in pending],
+                    # 只提交当前房间页签的行，回写时用合并后的全量配置，避免丢掉其他房间
+                    consumable_items=list(ctx.consumable_configs().values()),
+                )
                 ctx.reschedule_push_jobs()
                 message = (
                     "配置已保存，下一次检测起生效" if master else
@@ -1050,7 +1063,7 @@ def create_app(ctx: AppContext) -> Flask:
                 )
 
         st = ctx.push_gate.settings()
-        saved = ctx.storage.all_consumable_configs()
+        saved = ctx.consumable_configs()
         cached, _ = ctx.consumables_view()
         did_room = ctx.device_room_map()
         rows_map: dict[str, dict] = {}
@@ -1066,7 +1079,7 @@ def create_app(ctx: AppContext) -> Flask:
                 "key": key, "did": conf["did"] or "", "device": conf["device"] or "",
                 "name": conf["name"] or "", "enabled": True,
                 "threshold": DEFAULT_CONSUMABLE_THRESHOLD, "in_report": True,
-                "room": str(conf.get("room") or ""),
+                "room": str(conf.get("room") or "") or OTHER_ROOM,
             })
             row.update({
                 "enabled": bool(conf["enabled"]),

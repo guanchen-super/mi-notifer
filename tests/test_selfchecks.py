@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -27,9 +28,11 @@ SCRIPTS = [
 
 @pytest.mark.parametrize("script", SCRIPTS)
 def test_script_passes(script: str) -> None:
+    env = dict(os.environ, MI_NOTIFIER_NO_CONFIG_WRITEBACK="1")
     proc = subprocess.run(
         [sys.executable, str(TESTS_DIR / script)],
         cwd=str(ROOT),
+        env=env,
         capture_output=True,
         text=True,
         timeout=300,

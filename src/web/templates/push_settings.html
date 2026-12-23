@@ -63,9 +63,9 @@
   </div>
   {% if room_tabs %}
   <div class="room-tabs" id="consumable-room-tabs">
-    <a class="room-tab {{ 'active' if not room }}" href="{{ url_for('push_settings') }}">全部<span class="count">{{ consumables_total }}</span></a>
+    <a class="room-tab {{ 'active' if not room }}" data-keep-scroll href="{{ url_for('push_settings') }}">全部<span class="count">{{ consumables_total }}</span></a>
     {% for r, n in room_tabs %}
-    <a class="room-tab {{ 'active' if room == r }}" href="{{ url_for('push_settings', room=r) }}">{{ r }}<span class="count">{{ n }}</span></a>
+    <a class="room-tab {{ 'active' if room == r }}" data-keep-scroll href="{{ url_for('push_settings', room=r) }}">{{ r }}<span class="count">{{ n }}</span></a>
     {% endfor %}
   </div>
   {% endif %}
