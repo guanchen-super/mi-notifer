@@ -45,6 +45,10 @@ ENV_MAP: dict[str, tuple[str, type]] = {
     "SHOW_LAN_IP": ("ui.show_lan_ip", bool),
     "CONSUMABLE_ENABLED": ("notify.consumable.enabled", bool),
     "CONSUMABLE_THRESHOLD": ("notify.consumable.threshold", int),
+    "PUSH_ENABLED": ("notify.push.enabled", bool),
+    "PUSH_QUIET_START": ("notify.push.quiet_start", str),
+    "PUSH_QUIET_END": ("notify.push.quiet_end", str),
+    "CONSUMABLE_THRESHOLD_REPORT_TIME": ("notify.push.threshold_report_time", str),
     "LOG_LEVEL": ("log_level", str),
 }
 
