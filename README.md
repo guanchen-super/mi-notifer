@@ -114,7 +114,7 @@ mi-notifier 补的就是这一块：
 
 ```bash
 # 1. 拉取代码
-git clone https://github.com/<owner>/mi-notifier.git
+git clone https://github.com/guanchen-super/mi-notifier.git
 cd mi-notifier
 
 # 2. 准备目录并修正权限
