@@ -164,6 +164,15 @@ class Reporter:
         else:
             lines.append("- 无异常")
 
+        # 触发阈值的耗材信息写入报告，随其他报告一起推送或按设定时间单独推送
+        threshold_rows = self.storage.pending_threshold_reports()
+        if threshold_rows:
+            lines.append("")
+            lines.append("## 耗材阈值提醒")
+            lines.append("")
+            for row in threshold_rows:
+                lines.append(f"- {row['message']}")
+
         lines.append("")
         lines.append("## 最近检测趋势")
         lines.append("")

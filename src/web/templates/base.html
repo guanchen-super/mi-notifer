@@ -72,6 +72,7 @@
     <a href="{{ url_for('datasource') }}" class="{{ 'active' if request.endpoint=='datasource' else '' }}">数据源</a>
     <a href="{{ url_for('login_mijia') }}" class="{{ 'active' if request.endpoint=='login_mijia' else '' }}">扫码登录</a>
     <a href="{{ url_for('notify') }}" class="{{ 'active' if request.endpoint=='notify' else '' }}">通知设置</a>
+    <a href="{{ url_for('push_settings') }}" class="{{ 'active' if request.endpoint=='push_settings' else '' }}">推送与耗材提醒</a>
     <a href="{{ url_for('history') }}" class="{{ 'active' if request.endpoint=='history' else '' }}">事件历史</a>
     <a href="{{ url_for('report') }}" class="{{ 'active' if request.endpoint=='report' else '' }}">报告</a>
     <a href="{{ url_for('account') }}" class="{{ 'active' if request.endpoint=='account' else '' }}">账号</a>

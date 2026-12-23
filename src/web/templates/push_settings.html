@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+{% block title %}推送与耗材提醒 · mi-notifier{% endblock %}
+{% block content %}
+<h1>推送与耗材提醒</h1>
+{% if message %}<div class="msg {{ 'err' if error else 'ok' }}">{{ message }}</div>{% endif %}
+<div class="msg info">
+  本页保存的设置存在数据库里，<b>优先于 config.yaml</b>，保存后立即生效。
+</div>
+
+<form method="post" id="push-form">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<input type="hidden" name="consumable_rows" id="consumable-rows" value="{{ consumables|length }}">
+
+<div class="card">
+  <h2>推送总开关</h2>
+  <label style="margin-top:0">
+    <input type="checkbox" name="push_enabled" id="push-enabled" {{ 'checked' if settings.enabled }} style="width:auto">
+    启用推送（一键总开关）
+  </label>
+  <div class="muted" style="line-height:1.7">
+    关闭后<b>所有报告一律丢弃、不推送</b>；重新开启后<b>以初始状态重新开始记录</b>，
+    且不补推关闭期间产生的报告。
+  </div>
+</div>
+
+<div class="card" id="quiet-card">
+  <h2>屏蔽时间段</h2>
+  <div class="grid">
+    <div>
+      <label for="quiet-start">开始时间</label>
+      <input type="time" name="quiet_start" id="quiet-start" value="{{ settings.quiet_start }}"
+             {{ 'disabled' if not settings.enabled }}>
+    </div>
+    <div>
+      <label for="quiet-end">结束时间</label>
+      <input type="time" name="quiet_end" id="quiet-end" value="{{ settings.quiet_end }}"
+             {{ 'disabled' if not settings.enabled }}>
+    </div>
+  </div>
+  <div class="muted" style="margin-top:10px;line-height:1.7">
+    仅在推送总开关开启时可配置；起止时间留空表示不启用，支持跨天（例如 22:00 ~ 07:00）。<br>
+    屏蔽时段内生成的报告不立即推送，屏蔽时段结束后<b>同一设备的多份报告只取最新一条推送</b>。
+  </div>
+</div>
+
+<div class="card">
+  <h2>单独阈值报告推送时间</h2>
+  <label for="threshold-report-time">每日推送时间</label>
+  <input type="time" name="threshold_report_time" id="threshold-report-time"
+         value="{{ settings.threshold_report_time }}" placeholder="09:00">
+  <div class="muted" style="margin-top:10px;line-height:1.7">
+    耗材触发阈值时会将阈值信息写入报告。<b>若有其他报告，阈值信息携带在报告中一并推送</b>；
+    <b>若没有其他报告、仅有单独的阈值报告，则按此处设定的时间推送一次</b>（留空表示生成即推）。
+  </div>
+</div>
+
+<div class="card">
+  <h2>耗材提醒阈值配置</h2>
+  <div class="muted" style="margin-bottom:12px;line-height:1.7">
+    每项耗材可单独设置开关、阈值（剩余百分比，1~100）与是否加入报告；
+    新增项为默认<b>开启、20%、加入报告</b>。已发现的耗材会自动列出，也可手动添加尚未拉取到的耗材。
+  </div>
+  <div style="overflow-x:auto">
+  <table id="consumable-table">
+    <thead>
+      <tr>
+        <th>设备</th>
+        <th>耗材名称</th>
+        <th>设备 DID</th>
+        <th style="width:70px">启用</th>
+        <th style="width:110px">阈值（%）</th>
+        <th style="width:90px">加入报告</th>
+        <th style="width:60px">操作</th>
+      </tr>
+    </thead>
+    <tbody id="consumable-body">
+      {% for c in consumables %}
+      <tr>
+        <td><input type="hidden" name="c_{{ loop.index0 }}_key" value="{{ c.key }}">
+          <input name="c_{{ loop.index0 }}_device" value="{{ c.device }}" placeholder="设备名"></td>
+        <td><input name="c_{{ loop.index0 }}_name" value="{{ c.name }}" placeholder="耗材名"></td>
+        <td><input name="c_{{ loop.index0 }}_did" value="{{ c.did }}" placeholder="did"></td>
+        <td><input type="checkbox" name="c_{{ loop.index0 }}_enabled" {{ 'checked' if c.enabled }} style="width:auto"></td>
+        <td><input type="number" name="c_{{ loop.index0 }}_threshold" min="1" max="100"
+                   value="{{ c.threshold }}"></td>
+        <td><input type="checkbox" name="c_{{ loop.index0 }}_in_report" {{ 'checked' if c.in_report }} style="width:auto"></td>
+        <td><button type="button" class="linkbtn" onclick="removeRow(this)">删除</button></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <div class="row" style="margin-top:12px">
+    <button type="button" class="btn ghost" id="add-consumable">添加耗材</button>
+    <span class="muted">删除行只会取消界面配置，耗材触发时回到默认 20% 提醒</span>
+  </div>
+</div>
+
+<div><button type="submit" class="btn">保存设置</button></div>
+</form>
+{% endblock %}
+
+{% block script %}
+<script>
+(function(){
+  const master = document.getElementById('push-enabled');
+  const quietStart = document.getElementById('quiet-start');
+  const quietEnd = document.getElementById('quiet-end');
+  const card = document.getElementById('quiet-card');
+  function syncQuiet(){
+    const on = master.checked;
+    quietStart.disabled = !on;
+    quietEnd.disabled = !on;
+    card.style.opacity = on ? '1' : '0.55';
+  }
+  master.addEventListener('change', syncQuiet);
+  syncQuiet();
+
+  const body = document.getElementById('consumable-body');
+  const rowsInput = document.getElementById('consumable-rows');
+  let next = body.querySelectorAll('tr').length;
+  function removeRow(btn){
+    btn.closest('tr').remove();
+  }
+  document.getElementById('add-consumable').addEventListener('click', function(){
+    const i = next++;
+    rowsInput.value = String(next);
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td><input type="hidden" name="c_' + i + '_key" value="">' +
+        '<input name="c_' + i + '_device" placeholder="设备名"></td>' +
+      '<td><input name="c_' + i + '_name" placeholder="耗材名"></td>' +
+      '<td><input name="c_' + i + '_did" placeholder="did"></td>' +
+      '<td><input type="checkbox" name="c_' + i + '_enabled" checked style="width:auto"></td>' +
+      '<td><input type="number" name="c_' + i + '_threshold" min="1" max="100" value="20"></td>' +
+      '<td><input type="checkbox" name="c_' + i + '_in_report" checked style="width:auto"></td>' +
+      '<td><button type="button" class="linkbtn">删除</button></td>';
+    tr.querySelector('.linkbtn').addEventListener('click', function(){ removeRow(this); });
+    body.appendChild(tr);
+  });
+  body.querySelectorAll('.linkbtn').forEach(function(b){
+    b.addEventListener('click', function(){ removeRow(this); });
+  });
+})();
+</script>
+{% endblock %}

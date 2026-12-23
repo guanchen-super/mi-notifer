@@ -127,6 +127,27 @@ class Storage:
                     password_hash TEXT NOT NULL,
                     created_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS consumable_configs (
+                    key TEXT PRIMARY KEY,
+                    did TEXT DEFAULT '',
+                    device TEXT DEFAULT '',
+                    name TEXT DEFAULT '',
+                    enabled INTEGER DEFAULT 1,
+                    threshold INTEGER DEFAULT 20,
+                    in_report INTEGER DEFAULT 1,
+                    updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS push_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    detail TEXT,
+                    report_type TEXT DEFAULT 'event',
+                    event_id INTEGER,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             self._migrate(conn)
@@ -360,6 +381,104 @@ class Storage:
         with self._connect() as conn:
             conn.execute("UPDATE events SET notified=1 WHERE id=?", (int(event_id),))
 
+    def mark_event_discarded(self, event_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE events SET notified=2 WHERE id=?", (int(event_id),))
+
+    def mark_events_discarded(self) -> None:
+        """把未送达事件标为「已丢弃」，防止总开关重新开启后补推关闭期间的事件。
+
+        notified: 0=未送达/待推送，1=已送达，2=已丢弃（不参与补发）。
+        """
+        with self._connect() as conn:
+            conn.execute("UPDATE events SET notified=2 WHERE notified=0")
+
+    # ---------- 单项耗材配置 ----------
+    def all_consumable_configs(self) -> dict[str, dict]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM consumable_configs ORDER BY device, name").fetchall()
+            return {r["key"]: dict(r) for r in rows}
+
+    def save_consumable_config(self, key: str, did: str, device: str, name: str,
+                               enabled: bool, threshold: int, in_report: bool) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO consumable_configs
+                    (key, did, device, name, enabled, threshold, in_report, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    did=excluded.did, device=excluded.device, name=excluded.name,
+                    enabled=excluded.enabled, threshold=excluded.threshold,
+                    in_report=excluded.in_report, updated_at=excluded.updated_at
+                """,
+                (key, did, device, name, 1 if enabled else 0, int(threshold),
+                 1 if in_report else 0, now),
+            )
+
+    def delete_consumable_config(self, key: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM consumable_configs WHERE key=?", (key,))
+
+    # ---------- 推送队列（屏蔽时段 / 独立阈值报告） ----------
+    def enqueue_push_report(self, device_key: str, kind: str, title: str, message: str,
+                            detail: Optional[dict] = None,
+                            report_type: str = "event",
+                            event_id: Optional[int] = None,
+                            now: Optional[datetime] = None) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO push_reports
+                    (device_key, kind, title, message, detail, report_type, event_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (device_key, kind, title, message,
+                 json.dumps(detail or {}, ensure_ascii=False),
+                 report_type, event_id,
+                 (now or datetime.now()).isoformat(timespec="seconds")),
+            )
+            return int(cur.lastrowid)
+
+    def pending_push_reports(self, report_type: Optional[str] = None) -> list[dict]:
+        sql = "SELECT * FROM push_reports"
+        args: list = []
+        if report_type:
+            sql += " WHERE report_type=?"
+            args.append(report_type)
+        sql += " ORDER BY id ASC"
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+    def pending_threshold_reports(self) -> list[dict]:
+        """尚未推送的耗材阈值信息，供报告生成时写入「耗材阈值提醒」章节。"""
+        return self.pending_push_reports(report_type="threshold")
+
+    def delete_push_report(self, report_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM push_reports WHERE id=?", (int(report_id),))
+
+    def clear_push_reports(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM push_reports")
+
+    def reset_push_state(self) -> None:
+        """总开关重新开启时回到初始记录状态（不补推关闭期间的任何报告）。"""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute("DELETE FROM push_reports")
+            conn.execute("UPDATE events SET notified=2 WHERE notified=0")
+            # 离线计数与已通知标记清零，从初始状态重新开始记录
+            conn.execute(
+                "UPDATE device_state SET consecutive_offline=0, notified_offline=0, "
+                "recovered_at=NULL, updated_at=?", (now,)
+            )
+            conn.execute(
+                "DELETE FROM meta WHERE key IN ('consumable_reminded', 'last_heartbeat', "
+                "'push_quiet_cleared')"
+            )
+
     # ---------- meta（心跳等） ----------
     def get_meta(self, key: str) -> Optional[str]:
         with self._connect() as conn:
@@ -387,6 +506,7 @@ class Storage:
             conn.execute(
                 "DELETE FROM device_state WHERE updated_at IS NULL OR updated_at < ?", (cutoff,)
             )
+            conn.execute("DELETE FROM push_reports WHERE created_at < ?", (cutoff,))
         log.debug("已清理 %s 天前的历史记录", self.retention_days)
 
     # ---------- 设备档案 ----------
