@@ -14,6 +14,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# 回归测试不应把 Web 保存的设置写回仓库里的 config.yaml
+import os
+os.environ.setdefault("MI_NOTIFIER_NO_CONFIG_WRITEBACK", "1")
+
 collect_ignore = [
     "selftest.py",
     "test_web.py",

@@ -140,6 +140,22 @@ function post(url, data, cb) {
     });
 }
 function form(obj){ const d=new FormData(); for(const k in obj) d.append(k,obj[k]); return d; }
+// 房间分页切换时保持滚动位置，避免跳转回页面顶部
+(function(){
+  const KEY='mn-room-scroll';
+  document.addEventListener('click', function(e){
+    const tab=e.target.closest('.room-tab[data-keep-scroll]');
+    if(tab) sessionStorage.setItem(KEY, window.scrollY+'|'+location.pathname);
+  });
+  const raw=sessionStorage.getItem(KEY);
+  if(!raw) return;
+  sessionStorage.removeItem(KEY);
+  const pos=raw.split('|');
+  if(pos[1]!==location.pathname) return;
+  const y=Number(pos[0])||0;
+  window.scrollTo(0,y);
+  requestAnimationFrame(function(){ window.scrollTo(0,y); });
+})();
 </script>
 {% block script %}{% endblock %}
 </body>

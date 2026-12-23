@@ -69,9 +69,9 @@
 
   {% if room_tabs %}
   <div class="room-tabs" id="room-tabs">
-    <a class="room-tab {{ 'active' if not room }}" href="{{ url_for('devices', tab='devices') }}">全部<span class="count">{{ devices_total }}</span></a>
+    <a class="room-tab {{ 'active' if not room }}" data-keep-scroll href="{{ url_for('devices', tab='devices') }}">全部<span class="count">{{ devices_total }}</span></a>
     {% for r, n in room_tabs %}
-    <a class="room-tab {{ 'active' if room == r }}" href="{{ url_for('devices', tab='devices', room=r) }}">{{ r }}<span class="count">{{ n }}</span></a>
+    <a class="room-tab {{ 'active' if room == r }}" data-keep-scroll href="{{ url_for('devices', tab='devices', room=r) }}">{{ r }}<span class="count">{{ n }}</span></a>
     {% endfor %}
   </div>
   {% endif %}
@@ -102,7 +102,7 @@
         {% endif %}
       </td>
       <td>{{ name }}</td>
-      <td>{{ d.raw.get('group') or '-' }}</td>
+      <td>{{ d.raw.get('group') or '其他' }}</td>
       <td>
         {# 固件/信号只在数据源真的返回时才作为悬停提示，不占列宽 #}
         {% set extra = d.raw.get('extra') if d.raw.get('extra') is mapping else {} %}

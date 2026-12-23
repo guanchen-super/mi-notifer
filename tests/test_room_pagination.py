@@ -85,7 +85,7 @@ def test_devices_room_tabs_and_filter(client):
     living = client.get("/devices?tab=devices&room=客厅").data.decode("utf-8")
     assert "客厅灯" in living and "客厅空调" in living
     assert "卧室插座" not in living and "厨房净水器" not in living
-    assert 'class="room-tab active" href="/devices?tab=devices&amp;room=%E5%AE%A2%E5%8E%85"' in living
+    assert 'class="room-tab active" data-keep-scroll href="/devices?tab=devices&amp;room=%E5%AE%A2%E5%8E%85"' in living
 
     # 非法房间回退到全部
     fallback = client.get("/devices?tab=devices&room=不存在的房间").data.decode("utf-8")
@@ -164,3 +164,68 @@ def test_consumable_room_filled_from_provider_room_map():
     provider._get_api = lambda: _Api()
     items = provider.fetch_consumables()
     assert {c.did: c.room for c in items} == {"d1": "客厅", "d4": "厨房"}
+
+
+def test_roomless_items_grouped_as_other_and_scroll_preserved(client, ctx):
+    # 追加无房间设备与无房间耗材
+    with ctx._lock:
+        ctx._devices_cache = list(ctx._devices_cache) + [
+            Device(did="d9", name="无房间设备", room="", state=DeviceState.ONLINE)
+        ]
+        ctx._consumables_cache = list(ctx._consumables_cache) + [
+            Consumable(did="d9", device="无房间设备", name="电池", percent=30, state=1)
+        ]
+    dev_html = client.get("/devices?tab=devices").data.decode("utf-8")
+    assert "其他<span class=\"count\">1</span>" in dev_html
+    assert 'data-keep-scroll href="/devices?tab=devices&amp;room=%E5%85%B6%E4%BB%96"' in dev_html
+    other = client.get("/devices?tab=devices&room=其他").data.decode("utf-8")
+    assert "无房间设备" in other and "客厅灯" not in other and "卧室插座" not in other
+
+    cons_html = client.get("/").data.decode("utf-8")
+    assert "其他<span class=\"count\">1</span>" in cons_html
+    other_cons = client.get("/?room=其他").data.decode("utf-8")
+    assert "无房间设备" in other_cons and "厨房净水器" not in other_cons
+
+    push_html = client.get("/push-settings").data.decode("utf-8")
+    assert "其他<span class=\"count\">1</span>" in push_html
+    assert 'data-keep-scroll href="/push-settings?room=%E5%85%B6%E4%BB%96"' in push_html
+
+
+def test_web_settings_write_back_to_config_yaml(tmp_path, monkeypatch):
+    monkeypatch.delenv("MI_NOTIFIER_NO_CONFIG_WRITEBACK", raising=False)
+    cfg_file = tmp_path / "config.yaml"
+    ctx = AppContext(config_path=str(cfg_file), base_cfg=_cfg(tmp_path))
+    ctx.storage.save_user("admin", generate_password_hash("test1234"))
+    app = create_app(ctx)
+    c = app.test_client()
+    with c.session_transaction() as sess:
+        sess["user"] = "admin"
+        sess["_csrf_token"] = "t"
+
+    resp = c.post("/push-settings", headers=CSRF, data={
+        "csrf_token": "t", "push_enabled": "on",
+        "quiet_start": "22:00", "quiet_end": "07:00",
+        "threshold_report_time": "18:30",
+        "consumable_rows": "1",
+        "c_0_key": "d4|滤芯", "c_0_room": "厨房", "c_0_did": "d4",
+        "c_0_device": "厨房净水器", "c_0_name": "滤芯",
+        "c_0_enabled": "on", "c_0_threshold": "35", "c_0_in_report": "on",
+    })
+    assert resp.status_code == 200
+    assert cfg_file.exists()
+    import yaml
+    written = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+    assert written["notify"]["push"]["enabled"] is True
+    assert written["notify"]["push"]["quiet_start"] == "22:00"
+    assert written["notify"]["push"]["threshold_report_time"] == "18:30"
+    assert written["notify"]["consumable"]["items"][0]["threshold"] == 35
+    assert written["notify"]["consumable"]["items"][0]["room"] == "厨房"
+
+    # /notify 的改动同样写回
+    c.post("/notify", headers=CSRF, data={
+        "csrf_token": "t", "offline_threshold": "7",
+        "heartbeat_enabled": "on", "heartbeat_hours": "12",
+    })
+    written = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+    assert written["detection"]["offline_threshold"] == 7
+    assert written["heartbeat"]["interval_hours"] == 12.0
